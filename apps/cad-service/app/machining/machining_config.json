@@ -78,6 +78,8 @@
   "stock_form_formed_envelope_ratio": 3.0,
   "stock_form_ambiguity_margin": 0.10,
 
+  "mesh_max_bytes": 41943040,
+
   "length_decimals": 3,
   "area_decimals": 2,
   "volume_decimals": 2

@@ -548,6 +548,46 @@ def error_responses() -> Dict[int, Dict[str, Any]]:
     }
 
 
+_MESH_HEADERS = {
+    "X-Face-Fingerprint": "Equals `face_fingerprint` of the analysis of the same file",
+    "X-Mesh-Version": "GLB layout version",
+    "X-Face-Count": "Number of faces in the model",
+    "X-Source-Sha256": "SHA-256 of the uploaded file",
+}
+
+
+def mesh_responses() -> Dict[int, Dict[str, Any]]:
+    """``responses=`` block for the mesh route: a GLB, or the analysis errors."""
+    responses = error_responses()
+    too_large = responses[413]["content"]["application/json"]
+    too_large["examples"] = {
+        **too_large["examples"],
+        "mesh_too_large": {
+            "summary": "Mesh above the limit at the coarsest deflection",
+            "value": _error(
+                "MESH_TOO_LARGE",
+                "The mesh is 52428800 bytes at the coarsest deflection, above "
+                "the 41943040 byte limit.",
+                {
+                    "filename": "huge_assembly.step",
+                    "size_bytes": 52428800,
+                    "limit_bytes": 41943040,
+                },
+            ),
+        },
+    }
+    responses[413]["description"] = "File or mesh exceeds the configured size limit"
+    responses[200] = {
+        "description": "Binary glTF with per-face triangle ranges",
+        "content": {"model/gltf-binary": {"schema": {"type": "string", "format": "binary"}}},
+        "headers": {
+            name: {"description": text, "schema": {"type": "string"}}
+            for name, text in _MESH_HEADERS.items()
+        },
+    }
+    return responses
+
+
 def success_responses() -> Dict[int, Dict[str, Any]]:
     """``responses=`` block for 200 with both a typical and an edge-case example."""
     return {

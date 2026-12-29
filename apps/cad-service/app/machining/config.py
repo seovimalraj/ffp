@@ -346,6 +346,15 @@ class MachiningConfig(BaseModel):
         ),
     )
 
+    # --- mesh -------------------------------------------------------------
+    mesh_max_bytes: int = Field(
+        default=41943040,
+        description=(
+            "Largest GLB POST /api/v1/cad/mesh returns. A bigger one is meshed "
+            "again with a coarser deflection; triangles are never decimated."
+        ),
+    )
+
     # --- output -----------------------------------------------------------
     length_decimals: int = Field(default=3)
     area_decimals: int = Field(default=2)

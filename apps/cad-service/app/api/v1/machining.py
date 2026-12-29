@@ -1,8 +1,7 @@
-"""``POST /api/v1/cad/analyze-machining``.
+"""``POST /api/v1/cad/analyze-machining`` and ``POST /api/v1/cad/mesh``.
 
 The controller is intentionally thin: it validates the upload, hands the file
-to :class:`~app.machining.service.MachiningAnalysisService`, and guarantees the
-temporary file is removed. All geometry work lives in ``app.machining``.
+to :mod:`app.machining`, and guarantees the temporary file is removed. All geometry work lives in ``app.machining``.
 """
 
 from __future__ import annotations
@@ -11,12 +10,14 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from ...machining import occ
 from ...machining.config import get_machining_config
-from ...machining.openapi import error_responses, success_responses
+from ...machining.fingerprint import face_fingerprint
+from ...machining.mesh import MESH_VERSION, build_mesh, deflection_ladder
+from ...machining.openapi import error_responses, mesh_responses, success_responses
 from ...machining.parser import (
     SUPPORTED_FORMATS,
     CADParseError,
@@ -25,6 +26,7 @@ from ...machining.parser import (
     sanitize_filename,
     validate_extension,
 )
+from ...machining.part_names import read_part_names
 from ...machining.schemas import (
     ANALYSIS_VERSION,
     AnalysisError,
@@ -33,7 +35,8 @@ from ...machining.schemas import (
     MachiningErrorResponse,
     UnitSystem,
 )
-from ...machining.service import analyze_machining
+from ...machining.service import MachiningAnalysisService, analyze_machining
+from ...machining.topology import TopologyAnalyzer
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +297,142 @@ async def analyze_machining_endpoint(
 def _load_and_analyze(parser, path, filename, size, digest, options):
     loaded = parser.load(path, filename, size, digest)
     return analyze_machining(loaded, options, parser.config)
+
+
+MESH_DESCRIPTION = """
+Triangulates a **STEP**, **IGES** or **BREP** file into a binary glTF (GLB)
+whose triangle ranges carry the face ids of `analyze-machining`, so a viewer can
+highlight exactly the faces a feature names.
+
+One node per solid, in millimetres and in the analysis coordinates. Each mesh
+lists `extras.faceRanges` as `[faceId, firstTriangle, triangleCount]`.
+
+A mesh above the configured size limit is rebuilt with a coarser deflection.
+Triangles are never decimated: a model still too large at the coarsest step is
+rejected with `MESH_TOO_LARGE`.
+"""
+
+
+@router.post(
+    "/mesh",
+    summary="Mesh a CAD file into a face-linked GLB",
+    description=MESH_DESCRIPTION,
+    response_class=Response,
+    responses=mesh_responses(),
+)
+async def mesh_endpoint(
+    file: UploadFile = File(
+        ...,
+        description="The CAD file. Same formats and size cap as `analyze-machining`.",
+    ),
+):
+    config = get_machining_config()
+
+    if not occ.kernel_available():
+        return _error(
+            503,
+            "CAD_KERNEL_UNAVAILABLE",
+            (
+                "No OpenCASCADE binding is installed. Install 'OCP' (preferred) "
+                "or 'pythonocc-core' from conda-forge."
+            ),
+        )
+
+    filename = sanitize_filename(file.filename)
+    try:
+        validate_extension(filename)
+    except CADParseError as exc:
+        return _error(
+            exc.status_code,
+            exc.code,
+            exc.message,
+            {"filename": filename, "supported": sorted(SUPPORTED_FORMATS)},
+        )
+
+    parser = CADParser(config)
+    temp_path: Optional[str] = None
+
+    try:
+        temp_path, size, digest = await parser.stream_upload_to_temp(file, filename)
+
+        glb, headers = await run_in_threadpool(
+            _load_and_mesh, parser, temp_path, filename, size, digest
+        )
+
+        if len(glb) > config.mesh_max_bytes:
+            return _error(
+                413,
+                "MESH_TOO_LARGE",
+                (
+                    f"The mesh is {len(glb)} bytes at the coarsest deflection, "
+                    f"above the {config.mesh_max_bytes} byte limit."
+                ),
+                {
+                    "filename": filename,
+                    "size_bytes": len(glb),
+                    "limit_bytes": config.mesh_max_bytes,
+                },
+            )
+
+        # "filename" is a reserved LogRecord attribute, so it is not in `extra`.
+        logger.info(
+            "mesh complete for %s: %s faces, %s bytes",
+            filename,
+            headers["X-Face-Count"],
+            len(glb),
+        )
+        return Response(content=glb, media_type="model/gltf-binary", headers=headers)
+
+    except CADParseError as exc:
+        logger.info("mesh rejected: %s (%s)", exc.message, exc.code)
+        return _error(exc.status_code, exc.code, exc.message, {"filename": filename})
+    except occ.KernelUnavailable as exc:
+        return _error(503, "CAD_KERNEL_UNAVAILABLE", str(exc))
+    except Exception as exc:
+        logger.exception("meshing failed for %s", filename)
+        return _error(
+            500,
+            "ANALYSIS_FAILED",
+            f"Meshing failed unexpectedly: {type(exc).__name__}: {exc}",
+            {"filename": filename},
+        )
+    finally:
+        remove_quietly(temp_path)
+        try:
+            await file.close()
+        except Exception:
+            pass
+
+
+def _load_and_mesh(parser, path, filename, size, digest):
+    """The GLB and its response headers.
+
+    Walks the deflection ladder until the GLB fits; when even the coarsest step
+    does not, that last GLB is returned for the caller to reject.
+    """
+    config = parser.config
+    loaded = parser.load(path, filename, size, digest)
+    model = TopologyAnalyzer(config).build(loaded.shape)
+    # The same source as the analysis fingerprint, so the two are equal.
+    face_details = [
+        detail.model_dump(mode="json")
+        for detail in MachiningAnalysisService(config)._face_details(model)
+    ]
+    solids = list(occ.iter_unique_shapes(loaded.shape, occ.TopAbs_SOLID))
+    part_names = read_part_names(loaded.path, solids)
+
+    for deflection in deflection_ladder(model.bbox_min, model.bbox_max):
+        glb = build_mesh(loaded, model, part_names, deflection, face_details)
+        if len(glb) <= config.mesh_max_bytes:
+            break
+
+    headers = {
+        "X-Face-Fingerprint": face_fingerprint(face_details),
+        "X-Mesh-Version": str(MESH_VERSION),
+        "X-Face-Count": str(len(model.faces)),
+        "X-Source-Sha256": digest,
+    }
+    return glb, headers
 
 
 @router.get(
