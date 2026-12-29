@@ -178,12 +178,9 @@ class MachiningAnalysisService:
             timings,
             warnings,
             lambda: face_fingerprint(
-                detail.model_dump(mode="json")
-                for detail in (
-                    response.face_details
-                    if options.include_face_details
-                    else self._face_details(model)
-                )
+                _dump_face_details(response.face_details)
+                if options.include_face_details
+                else fingerprint_face_details(model, self.config)
             ),
         )
         if options.include_topology_entities:
@@ -709,3 +706,17 @@ def analyze_machining(
     else:
         payload["units"] = "mm"
     return payload
+
+
+def _dump_face_details(details: List[FaceDetail]) -> List[dict]:
+    return [detail.model_dump(mode="json") for detail in details]
+
+
+def fingerprint_face_details(model: ShapeModel, config: MachiningConfig) -> List[dict]:
+    """The face-detail dicts ``face_fingerprint`` is taken from.
+
+    Both the analysis and the mesh route call this (the analysis reuses its
+    returned ``face_details`` when it has them, dumped the same way), so their
+    fingerprints are equal by construction.
+    """
+    return _dump_face_details(MachiningAnalysisService(config)._face_details(model))

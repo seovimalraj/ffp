@@ -36,6 +36,13 @@ _LADDER_STEPS = 5
 _FIRST_ANGULAR = 0.35
 _MAX_ANGULAR = 1.0
 _SAME_VOLUME = 1e-6
+_FALLBACK_LINEAR = 0.1  # mm, for a model with no usable bounding box
+# GLB header and JSON chunk header (plus 8 for the BIN chunk header when there
+# are triangles), and the shortest range entry "[1,0,0]," per face: the floor
+# of the non-triangle part of the size estimate.
+_GLB_FIXED_BYTES = 12 + 8
+_BIN_HEADER_BYTES = 8
+_RANGE_MIN_BYTES = 8
 
 
 @dataclass
@@ -45,10 +52,7 @@ class Deflection:
     relative: bool = False
 
 
-def deflection_ladder(bbox_min: Sequence[float], bbox_max: Sequence[float]) -> list[Deflection]:
-    """Five steps from fine to coarse, for retrying a mesh that is too big."""
-    diag = math.dist(bbox_min, bbox_max)
-    linear = max(0.01, diag * 0.0005)
+def _ladder_from(linear: float) -> list[Deflection]:
     angular = _FIRST_ANGULAR
     ladder = []
     for _ in range(_LADDER_STEPS):
@@ -56,6 +60,35 @@ def deflection_ladder(bbox_min: Sequence[float], bbox_max: Sequence[float]) -> l
         linear *= 2.0
         angular = min(angular * 1.5, _MAX_ANGULAR)
     return ladder
+
+
+def deflection_ladder(bbox_min: Sequence[float], bbox_max: Sequence[float]) -> list[Deflection]:
+    """Five steps from fine to coarse, for retrying a mesh that is too big."""
+    return _ladder_from(max(0.01, math.dist(bbox_min, bbox_max) * 0.0005))
+
+
+def _shape_box(shape: Any) -> Optional[tuple]:
+    try:
+        box = occ.Bnd_Box()
+        occ.add_to_bbox(shape, box, False)
+        if box.IsVoid():
+            return None
+        corners = [float(v) for v in box.Get()]
+        return corners[:3], corners[3:]
+    except Exception as exc:
+        logger.debug("Shape bounding box for the mesh ladder failed: %s", exc)
+        return None
+
+
+def _ladder_for(shape: Any, model: ShapeModel) -> list[Deflection]:
+    """The ladder from the model box, else the shape's box, else from 0.1 mm."""
+    diagonal = math.dist(model.bbox_min, model.bbox_max)
+    if diagonal > 0:  # also False for NaN
+        return deflection_ladder(model.bbox_min, model.bbox_max)
+    box = _shape_box(shape)
+    if box is not None and math.dist(*box) > 0:
+        return deflection_ladder(*box)
+    return _ladder_from(_FALLBACK_LINEAR)
 
 
 def _face_owners(model: ShapeModel, solids: list) -> dict[int, Optional[int]]:
@@ -110,8 +143,17 @@ def _group_geometry(model: ShapeModel, face_ids: list[int]):
 def _volume(solid: Any) -> Optional[float]:
     try:
         return float(occ.volume_props(solid).Mass())
-    except Exception:
+    except Exception as exc:
+        logger.debug("Solid volume for instance grouping failed: %s", exc)
         return None
+
+
+def _is_mirrored(solid: Any) -> bool:
+    try:
+        return bool(solid.Location().Transformation().IsNegative())
+    except Exception as exc:
+        logger.debug("Solid location could not be read: %s", exc)
+        return False
 
 
 def _instance_of(solids: list, raw_names: list[Optional[str]]) -> list[int]:
@@ -123,9 +165,18 @@ def _instance_of(solids: list, raw_names: list[Optional[str]]) -> list[int]:
             volumes[k] = _volume(solids[k])
         return volumes[k]
 
+    mirrored = [_is_mirrored(solid) for solid in solids]
     result = []
     for k, solid in enumerate(solids):
-        match = next((j for j in range(k) if solid.IsPartner(solids[j])), None)
+        # A mirrored copy shares the TShape but is the opposite-hand part.
+        match = next(
+            (
+                j
+                for j in range(k)
+                if mirrored[j] == mirrored[k] and solid.IsPartner(solids[j])
+            ),
+            None,
+        )
         if match is None and raw_names[k] is not None:
             for j in range(k):
                 if raw_names[j] != raw_names[k]:
@@ -140,25 +191,51 @@ def _instance_of(solids: list, raw_names: list[Optional[str]]) -> list[int]:
     return result
 
 
-def build_mesh(
+@dataclass
+class MeshPlan:
+    """Everything about a mesh that does not depend on the deflection."""
+
+    loaded: LoadedModel
+    model: ShapeModel
+    solids: list
+    faces_by_owner: dict[Optional[int], list[int]]  # solid index (None: no solid) -> face ids
+    displays: list[str]
+    raws: list[Optional[str]]
+    instances: list[int]
+    fingerprint: str
+    ladder: list[Deflection]
+
+
+@dataclass
+class MeshOutcome:
+    """Result of walking the ladder: a GLB that fits, or the size that did not."""
+
+    glb: Optional[bytes]
+    deflection: Optional[Deflection]
+    step: Optional[int]  # ladder index built, None when nothing fitted
+    steps_tried: int
+    ladder_length: int
+    smallest_bytes: int  # real length where a GLB was written, else the estimate
+
+
+def prepare_mesh(
     loaded: LoadedModel,
     model: ShapeModel,
     part_names: Optional[list],
-    deflection: Deflection,
     face_details: list[dict],
-) -> bytes:
-    """Triangulate ``loaded.shape`` and return the face-linked GLB.
+) -> MeshPlan:
+    """Work done once per request, before any step of the ladder.
 
     ``model`` must be the ``ShapeModel`` built from ``loaded.shape``: its face
     ids are the ones written. ``part_names`` holds one ``PartName(display,
     raw)`` per solid, or None for "Part k". ``face_details`` are the
     ``FaceDetail.model_dump(mode="json")`` dicts the fingerprint is taken from.
     """
-    shape = loaded.shape
-    occ.mesh_shape(shape, deflection.linear, deflection.angular, deflection.relative)
+    solids = list(occ.iter_unique_shapes(loaded.shape, occ.TopAbs_SOLID))
 
-    solids = list(occ.iter_unique_shapes(shape, occ.TopAbs_SOLID))
-    owners = _face_owners(model, solids)
+    faces_by_owner: dict[Optional[int], list[int]] = {}
+    for face_id, owner in sorted(_face_owners(model, solids).items()):
+        faces_by_owner.setdefault(owner, []).append(face_id)
 
     if part_names is None:
         displays = [f"Part {k + 1}" for k in range(len(solids))]
@@ -171,22 +248,58 @@ def build_mesh(
             )
         displays = [name.display for name in part_names]
         raws = [name.raw for name in part_names]
-    instances = _instance_of(solids, raws)
 
+    return MeshPlan(
+        loaded=loaded,
+        model=model,
+        solids=solids,
+        faces_by_owner=faces_by_owner,
+        displays=displays,
+        raws=raws,
+        instances=_instance_of(solids, raws),
+        fingerprint=face_fingerprint(face_details),
+        ladder=_ladder_for(loaded.shape, model),
+    )
+
+
+def triangulate(plan: MeshPlan, deflection: Deflection) -> int:
+    """Mesh the shape at ``deflection``; return the GLB size estimate in bytes.
+
+    The binary part is exact - 12 bytes per vertex and per triangle of every
+    face that has triangles - and the JSON part is its floor, so the estimate
+    never exceeds the GLB ``write_mesh`` then produces (barring a face whose
+    triangles cannot be read, which is written empty). Only counts are read.
+    """
+    occ.mesh_shape(plan.loaded.shape, deflection.linear, deflection.angular, deflection.relative)
+    binary = 0
+    for face_id, face in plan.model._occ_faces.items():
+        try:
+            nodes, triangles = occ.face_triangulation_size(face)
+        except Exception as exc:
+            logger.debug("Face %s triangulation size could not be read: %s", face_id, exc)
+            continue
+        if triangles:
+            binary += 12 * nodes + 12 * triangles
+    if binary:
+        binary += _BIN_HEADER_BYTES
+    return binary + _GLB_FIXED_BYTES + _RANGE_MIN_BYTES * len(plan.model._occ_faces)
+
+
+def write_mesh(plan: MeshPlan, deflection: Deflection) -> bytes:
+    """The face-linked GLB from the triangulation ``triangulate`` just made."""
+    model = plan.model
     nodes: list[GlbNode] = []
-    for k in range(len(solids)):
-        positions, indices, ranges = _group_geometry(
-            model, [f for f, owner in owners.items() if owner == k]
-        )
+    for k in range(len(plan.solids)):
+        positions, indices, ranges = _group_geometry(model, plan.faces_by_owner.get(k, []))
         extras = {
             "solidIndex": k,
-            "partName": displays[k],
-            "rawName": raws[k],
-            "instanceOf": instances[k],
+            "partName": plan.displays[k],
+            "rawName": plan.raws[k],
+            "instanceOf": plan.instances[k],
         }
-        nodes.append(GlbNode(displays[k], extras, positions, indices, ranges))
+        nodes.append(GlbNode(plan.displays[k], extras, positions, indices, ranges))
 
-    loose = [f for f, owner in owners.items() if owner is None]
+    loose = plan.faces_by_owner.get(None)
     if loose:
         positions, indices, ranges = _group_geometry(model, loose)
         extras = {
@@ -199,11 +312,46 @@ def build_mesh(
 
     asset_extras = {
         "analysisVersion": ANALYSIS_VERSION,
-        "sourceSha256": loaded.sha256,
-        "faceFingerprint": face_fingerprint(face_details),
+        "sourceSha256": plan.loaded.sha256,
+        "faceFingerprint": plan.fingerprint,
         "meshVersion": MESH_VERSION,
         "faceCount": len(model.faces),
-        "solidCount": len(solids),
+        "solidCount": len(plan.solids),
         "deflection": asdict(deflection),
     }
     return write_glb(nodes, asset_extras)
+
+
+def mesh_within_limit(plan: MeshPlan, max_bytes: int) -> MeshOutcome:
+    """Walk the ladder fine to coarse; return the first GLB of at most ``max_bytes``.
+
+    A step whose estimate is already over the limit is not written. A written
+    GLB is still checked by its real length.
+    """
+    smallest: Optional[int] = None
+    for step, deflection in enumerate(plan.ladder):
+        size = triangulate(plan, deflection)
+        if size <= max_bytes:
+            glb = write_mesh(plan, deflection)
+            if len(glb) <= max_bytes:
+                return MeshOutcome(glb, deflection, step, step + 1, len(plan.ladder), len(glb))
+            size = len(glb)
+            del glb
+        smallest = size if smallest is None else min(smallest, size)
+    return MeshOutcome(None, None, None, len(plan.ladder), len(plan.ladder), smallest or 0)
+
+
+def build_mesh(
+    loaded: LoadedModel,
+    model: ShapeModel,
+    part_names: Optional[list],
+    deflection: Deflection,
+    face_details: list[dict],
+) -> bytes:
+    """Triangulate ``loaded.shape`` at one deflection and return the GLB.
+
+    The arguments are those of :func:`prepare_mesh`.
+    """
+    plan = prepare_mesh(loaded, model, part_names, face_details)
+    triangulate(plan, deflection)
+    return write_mesh(plan, deflection)

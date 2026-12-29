@@ -81,8 +81,8 @@ def read_xcaf_document(
     reader.SetMatMode(materials)
     if gdt and hasattr(reader, "SetGDTMode"):
         reader.SetGDTMode(True)
-    if millimetres:
-        occ.set_static_cval("xstep.cascade.unit", "MM")
+    if millimetres and not occ.set_static_cval("xstep.cascade.unit", "MM"):
+        logger.debug("xstep.cascade.unit could not be pinned to MM for %s", path)
 
     status = reader.ReadFile(path)
     if status != occ.IFSelect_RetDone:

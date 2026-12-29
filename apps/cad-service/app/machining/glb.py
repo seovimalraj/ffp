@@ -91,11 +91,12 @@ def write_glb(nodes: list[GlbNode], asset_extras: dict) -> bytes:
 
     text = json.dumps(gltf, separators=(",", ":"), allow_nan=False).encode("utf-8")
     text += b" " * (-len(text) % 4)
-    chunks = [struct.pack("<I4s", len(text), _JSON), text]
+    length = 12 + 8 + len(text) + (8 + len(binary) if binary else 0)
+    parts = [struct.pack("<4sII", _MAGIC, _VERSION, length), struct.pack("<I4s", len(text), _JSON), text]
     if binary:
-        chunks += [struct.pack("<I4s", len(binary), _BIN), bytes(binary)]
-    body = b"".join(chunks)
-    return struct.pack("<4sII", _MAGIC, _VERSION, 12 + len(body)) + body
+        parts += [struct.pack("<I4s", len(binary), _BIN), binary]
+    # One join, so the binary chunk is copied once rather than three times.
+    return b"".join(parts)
 
 
 def read_glb(data: bytes) -> tuple[dict, bytes]:

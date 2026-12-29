@@ -636,8 +636,9 @@ def _write_xcaf(doc, path: Path) -> str:
 def assembly_with_repeated_bolts(tmp_path: Path) -> str:
     """A plate plus one bolt shape used three times (x = 20, 50, 80), no names.
 
-    The bolts share one TShape through ``Moved``; whether the plain STEP writer
-    and reader keep that sharing is up to OCCT.
+    The bolts share one TShape through ``Moved``. Measured: the plain STEP
+    writer and reader keep that sharing, so the loaded bolts are partners
+    (``test_repeated_bolts_share_one_shape_after_the_step_round_trip``).
     """
     plate, bolt = _plate_and_bolt()
     parts = [plate] + [bolt.Moved(_bolt_location(x)) for x in _BOLT_X]

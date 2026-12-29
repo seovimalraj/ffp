@@ -558,6 +558,8 @@ _MESH_HEADERS = {
 
 def mesh_responses() -> Dict[int, Dict[str, Any]]:
     """``responses=`` block for the mesh route: a GLB, or the analysis errors."""
+    from .schemas import MachiningErrorResponse
+
     responses = error_responses()
     too_large = responses[413]["content"]["application/json"]
     too_large["examples"] = {
@@ -566,17 +568,36 @@ def mesh_responses() -> Dict[int, Dict[str, Any]]:
             "summary": "Mesh above the limit at the coarsest deflection",
             "value": _error(
                 "MESH_TOO_LARGE",
-                "The mesh is 52428800 bytes at the coarsest deflection, above "
-                "the 41943040 byte limit.",
+                "The mesh is at least 52428800 bytes even at the coarsest "
+                "deflection, above the 41943040 byte limit.",
                 {
                     "filename": "huge_assembly.step",
                     "size_bytes": 52428800,
                     "limit_bytes": 41943040,
+                    "steps_tried": 5,
                 },
             ),
         },
     }
     responses[413]["description"] = "File or mesh exceeds the configured size limit"
+    responses[500] = {
+        "model": MachiningErrorResponse,
+        "description": "Meshing failed unexpectedly",
+        "content": {
+            "application/json": {
+                "examples": {
+                    "mesh_failed": {
+                        "summary": "Unexpected failure while meshing",
+                        "value": _error(
+                            "MESH_FAILED",
+                            "Meshing failed unexpectedly: RuntimeError: ...",
+                            {"filename": "bracket.step"},
+                        ),
+                    }
+                }
+            }
+        },
+    }
     responses[200] = {
         "description": "Binary glTF with per-face triangle ranges",
         "content": {"model/gltf-binary": {"schema": {"type": "string", "format": "binary"}}},

@@ -630,3 +630,17 @@ def face_triangles(face: Any) -> Optional[tuple]:
     if (face.Orientation() == TopAbs_REVERSED) != mirrored:
         indices = indices[:, [0, 2, 1]]
     return positions, indices
+
+
+def face_triangulation_size(face: Any) -> tuple[int, int]:
+    """``(nodes, triangles)`` of a meshed face, ``(0, 0)`` if it has none.
+
+    Reads only the counts, so sizing a mesh costs far less than reading it.
+    """
+    fn = _resolve_static((require_symbol("BRep_Tool"),), "Triangulation")
+    if fn is None:
+        raise KernelUnavailable("BRep_Tool.Triangulation unavailable in this binding")
+    triangulation = fn(face, require_symbol("TopLoc_Location")())
+    if triangulation is None:
+        return 0, 0
+    return int(triangulation.NbNodes()), int(triangulation.NbTriangles())

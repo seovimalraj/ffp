@@ -20,6 +20,7 @@ from app.api.v1 import machining as machining_router
 from app.machining import occ
 from app.machining.config import MachiningConfig, get_machining_config
 from app.machining.glb import read_glb
+from app.machining import mesh as mesh_module
 from app.machining.mesh import MESH_VERSION
 from app.machining.schemas import MachiningErrorResponse
 
@@ -51,15 +52,25 @@ def _with_limit(monkeypatch, limit: int) -> None:
     monkeypatch.setattr(machining_router, "get_machining_config", lambda: config)
 
 
-def _record_builds(monkeypatch, sizes: list) -> list:
-    """Replace the mesher with one returning ``sizes[i]`` bytes on call i."""
-    steps: list = []
+def _record_builds(monkeypatch, sizes: list, estimates=None, tried=None) -> list:
+    """Make write i return ``sizes[i]`` bytes and step k estimate ``estimates[k]``.
 
-    def fake(loaded, model, part_names, deflection, face_details):
+    Estimates default to 0, so every step is written. Returns the deflections
+    written; ``tried`` collects the deflections triangulated.
+    """
+    steps: list = []
+    tried = [] if tried is None else tried
+
+    def fake_triangulate(plan, deflection):
+        tried.append(deflection)
+        return 0 if estimates is None else estimates[len(tried) - 1]
+
+    def fake_write(plan, deflection):
         steps.append(deflection)
         return b"x" * sizes[len(steps) - 1]
 
-    monkeypatch.setattr(machining_router, "build_mesh", fake)
+    monkeypatch.setattr(mesh_module, "triangulate", fake_triangulate)
+    monkeypatch.setattr(mesh_module, "write_mesh", fake_write)
     return steps
 
 
@@ -134,6 +145,7 @@ def test_too_large_is_413_not_decimated(monkeypatch, client, tmp_path):
     assert body["errors"][0]["code"] == "MESH_TOO_LARGE"
     assert body["errors"][0]["detail"]["limit_bytes"] == 100
     assert body["errors"][0]["detail"]["size_bytes"] > 100
+    assert body["errors"][0]["detail"]["steps_tried"] == 5
     assert _temp_files() - before == set()
 
 
@@ -198,7 +210,9 @@ def test_mesh_succeeds_with_info_logging_on(client, tmp_path, caplog):
 
 def test_the_route_is_documented(client):
     responses = client.app.openapi()["paths"][ENDPOINT]["post"]["responses"]
-    assert set(responses) >= {"200", "400", "413", "415", "422", "503"}
+    assert set(responses) >= {"200", "400", "413", "415", "422", "500", "503"}
+    failed = responses["500"]["content"]["application/json"]["examples"]
+    assert [e["value"]["errors"][0]["code"] for e in failed.values()] == ["MESH_FAILED"]
     assert set(responses["200"]["content"]) == {"model/gltf-binary"}
     assert set(responses["200"]["headers"]) == {
         "X-Face-Fingerprint",
@@ -213,3 +227,101 @@ def test_the_route_is_documented(client):
     assert set(analyze["413"]["content"]["application/json"]["examples"]) == {
         "too_large"
     }
+
+
+@requires_kernel
+def test_when_every_estimate_is_over_no_glb_is_built(monkeypatch, client, tmp_path, caplog):
+    _with_limit(monkeypatch, 100)
+    written = _record_builds(monkeypatch, [], estimates=[900, 800, 700, 600, 500])
+    caplog.set_level(logging.INFO, logger=machining_router.logger.name)
+
+    response = _post(client, ENDPOINT, fixtures.plate_with_hole_pattern(tmp_path))
+
+    assert response.status_code == 413
+    detail = response.json()["errors"][0]["detail"]
+    assert written == []
+    assert detail == {
+        "filename": "plate_with_hole_pattern.step",
+        "size_bytes": 500,
+        "limit_bytes": 100,
+        "steps_tried": 5,
+    }
+    record = next(r for r in caplog.records if "MESH_TOO_LARGE" in r.getMessage())
+    assert record.levelno == logging.WARNING
+    assert "500 bytes" in record.getMessage()
+    assert "limit 100" in record.getMessage()
+    assert "5 of 5 steps" in record.getMessage()
+
+
+@requires_kernel
+def test_a_step_estimated_over_the_limit_is_skipped(monkeypatch, client, tmp_path):
+    _with_limit(monkeypatch, 100)
+    tried: list = []
+    written = _record_builds(
+        monkeypatch, [60], estimates=[900, 800, 50, 40, 30], tried=tried
+    )
+
+    response = _post(client, ENDPOINT, fixtures.plate_with_hole_pattern(tmp_path))
+
+    assert response.status_code == 200
+    assert response.content == b"x" * 60
+    assert len(tried) == 3
+    assert written == [tried[2]]
+
+
+@requires_kernel
+def test_success_is_logged_with_sizes_and_timing(client, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger=machining_router.logger.name)
+    response = _post(client, ENDPOINT, fixtures.named_assembly(tmp_path))
+    assert response.status_code == 200
+    record = next(r for r in caplog.records if r.getMessage().startswith("mesh complete"))
+    text = record.getMessage()
+    assert f"{response.headers['x-face-count']} faces" in text
+    assert "4 solids" in text
+    assert f"{len(response.content)} bytes" in text
+    assert "step 1 of 5" in text
+    assert text.rstrip().endswith(" s")
+
+
+@requires_kernel
+def test_an_unexpected_failure_is_500_mesh_failed(monkeypatch, client, tmp_path):
+    def boom(*args, **kwargs):
+        raise RuntimeError("kernel fell over")
+
+    monkeypatch.setattr(machining_router, "prepare_mesh", boom)
+    before = _temp_files()
+    response = _post(client, ENDPOINT, fixtures.plate_with_hole_pattern(tmp_path))
+    assert response.status_code == 500
+    body = response.json()
+    MachiningErrorResponse.model_validate(body)
+    assert body["errors"][0]["code"] == "MESH_FAILED"
+    assert "kernel fell over" in body["errors"][0]["message"]
+    assert _temp_files() - before == set()
+
+
+def _brep_box(tmp_path) -> str:
+    path = str(tmp_path / "box.brep")
+    write = occ._resolve_static((occ.breptools, occ.BRepTools), "Write")
+    write(fixtures._box(0, 0, 0, 10, 20, 30), path)
+    return path
+
+
+@requires_kernel
+def test_part_names_are_read_only_for_step(monkeypatch, client, tmp_path):
+    calls: list = []
+    real = machining_router.read_part_names
+
+    def spy(path, solids):
+        calls.append(path)
+        return real(path, solids)
+
+    monkeypatch.setattr(machining_router, "read_part_names", spy)
+
+    response = _post(client, ENDPOINT, _brep_box(tmp_path))
+    assert response.status_code == 200, response.text
+    assert calls == []
+    gltf, _ = read_glb(response.content)
+    assert [n["name"] for n in gltf["nodes"]] == ["Part 1"]
+
+    response = _post(client, ENDPOINT, fixtures.named_assembly(tmp_path))
+    assert response.status_code == 200 and len(calls) == 1

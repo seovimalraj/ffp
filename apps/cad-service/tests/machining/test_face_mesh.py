@@ -3,16 +3,30 @@
 from __future__ import annotations
 
 import os
+import struct
+from dataclasses import asdict
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from app.machining import occ
 from app.machining.fingerprint import face_fingerprint
 from app.machining.glb import read_glb
 from app.machining.parser import LoadedModel
-from app.machining.mesh import MESH_VERSION, Deflection, build_mesh, deflection_ladder
+from app.machining import mesh as mesh_module
+from app.machining.mesh import (
+    MESH_VERSION,
+    Deflection,
+    build_mesh,
+    deflection_ladder,
+    mesh_within_limit,
+    prepare_mesh,
+    triangulate,
+    write_mesh,
+)
 from app.machining.schemas import ANALYSIS_VERSION
-from app.machining.service import MachiningAnalysisService
+from app.machining.service import MachiningAnalysisService, fingerprint_face_details
 from app.machining.topology import TopologyAnalyzer
 
 from . import fixtures
@@ -130,6 +144,17 @@ def test_repeated_bolts_stay_distinct_and_grouped(parser, tmp_path):
     assert [n["extras"]["instanceOf"] for n in bolts] == [first, first, first]
     plate = next(n for n in nodes if n not in bolts)
     assert plate["extras"]["instanceOf"] == plate["extras"]["solidIndex"]
+
+
+@requires_kernel
+def test_repeated_bolts_share_one_shape_after_the_step_round_trip(parser, tmp_path):
+    plan = _plan(parser, fixtures.assembly_with_repeated_bolts(tmp_path))
+    groups: dict = {}
+    for k, first in enumerate(plan.instances):
+        groups.setdefault(first, []).append(plan.solids[k])
+    (bolts,) = [solids for solids in groups.values() if len(solids) > 1]
+    assert len(bolts) == 3
+    assert all(b.IsPartner(bolts[0]) for b in bolts[1:])
 
 
 @requires_kernel
@@ -331,3 +356,157 @@ def test_named_assembly_loads_with_four_solids(parser, tmp_path):
 @requires_kernel
 def test_flat_multibody_named_loads_with_two_solids(parser, tmp_path):
     assert _solid_count(parser, fixtures.flat_multibody_named(tmp_path)) == 2
+
+
+# -- ladder cost: plan once, estimate before writing ---------------------------
+
+
+def _plan(parser, path, part_names=None):
+    loaded, model, details = _prepare(parser, path)
+    return prepare_mesh(loaded, model, part_names, details)
+
+
+@requires_kernel
+def test_plan_groups_face_ids_by_owner_once(parser, tmp_path):
+    plan = _plan(parser, _box_with_loose_faces(tmp_path))
+    assert set(plan.faces_by_owner) == {0, None}
+    assert len(plan.faces_by_owner[0]) == 6 and len(plan.faces_by_owner[None]) == 2
+    for ids in plan.faces_by_owner.values():
+        assert ids == sorted(ids)
+    assert sorted(sum(plan.faces_by_owner.values(), [])) == sorted(plan.model.faces)
+
+
+@requires_kernel
+def test_estimate_is_a_lower_bound_within_the_json_of_the_real_size(parser, tmp_path):
+    plan = _plan(parser, fixtures.plate_with_hole_pattern(tmp_path))
+    for step in plan.ladder[:2]:
+        estimate = triangulate(plan, step)
+        glb = write_mesh(plan, step)
+        (json_length,) = struct.unpack_from("<I", glb, 12)
+        assert estimate <= len(glb) <= estimate + json_length
+
+
+@requires_kernel
+def test_build_mesh_equals_triangulate_then_write(parser, tmp_path):
+    loaded, model, details = _prepare(parser, fixtures.two_body_assembly(tmp_path))
+    plan = prepare_mesh(loaded, model, None, details)
+    step = plan.ladder[1]
+    triangulate(plan, step)
+    assert write_mesh(plan, step) == build_mesh(loaded, model, None, step, details)
+
+
+@requires_kernel
+def test_ladder_stops_at_the_first_step_that_fits(parser, tmp_path):
+    plan = _plan(parser, fixtures.plate_with_hole_pattern(tmp_path))
+    sizes = []
+    for step in plan.ladder:
+        triangulate(plan, step)
+        sizes.append(len(write_mesh(plan, step)))
+    k = next(i for i, size in enumerate(sizes) if size < sizes[0])
+
+    outcome = mesh_within_limit(plan, sizes[k])
+
+    assert (outcome.step, outcome.steps_tried, len(outcome.glb)) == (k, k + 1, sizes[k])
+    assert outcome.deflection == plan.ladder[k]
+    gltf, _ = read_glb(outcome.glb)
+    assert gltf["asset"]["extras"]["deflection"] == asdict(plan.ladder[k])
+
+
+def _fake_ladder(monkeypatch, estimates, sizes):
+    """A plan whose steps estimate and write the given sizes; returns the writes."""
+    plan = SimpleNamespace(ladder=deflection_ladder((0, 0, 0), (300, 400, 0)))
+    written: list = []
+    monkeypatch.setattr(
+        mesh_module, "triangulate", lambda p, d: estimates[plan.ladder.index(d)]
+    )
+
+    def write(p, d):
+        written.append(d)
+        return b"x" * sizes[len(written) - 1]
+
+    monkeypatch.setattr(mesh_module, "write_mesh", write)
+    return plan, written
+
+
+def test_a_step_estimated_over_the_limit_is_not_written(monkeypatch):
+    plan, written = _fake_ladder(monkeypatch, [900, 800, 50, 40, 30], [50])
+    outcome = mesh_within_limit(plan, 100)
+    assert written == [plan.ladder[2]]
+    assert (outcome.step, outcome.steps_tried, outcome.glb) == (2, 3, b"x" * 50)
+
+
+def test_when_every_estimate_is_over_nothing_is_written(monkeypatch):
+    plan, written = _fake_ladder(monkeypatch, [900, 800, 700, 600, 500], [])
+    outcome = mesh_within_limit(plan, 100)
+    assert written == []
+    assert outcome.glb is None and outcome.step is None
+    assert (outcome.steps_tried, outcome.smallest_bytes) == (5, 500)
+
+
+def test_a_written_glb_is_checked_by_its_real_length(monkeypatch):
+    plan, written = _fake_ladder(monkeypatch, [10] * 5, [150, 120, 90])
+    outcome = mesh_within_limit(plan, 100)
+    assert len(written) == 3 and outcome.step == 2 and len(outcome.glb) == 90
+
+
+def test_smallest_size_mixes_estimates_and_real_lengths(monkeypatch):
+    plan, _ = _fake_ladder(monkeypatch, [900, 10, 800, 700, 600], [150])
+    outcome = mesh_within_limit(plan, 100)
+    assert outcome.glb is None and outcome.smallest_bytes == 150
+
+
+@requires_kernel
+def test_fingerprint_face_details_is_the_dumped_service_list(parser, tmp_path):
+    _, model, details = _prepare(parser, fixtures.plate_with_hole_pattern(tmp_path))
+    assert fingerprint_face_details(model, parser.config) == details
+
+
+# -- degenerate bounding box ---------------------------------------------------
+
+
+@requires_kernel
+def test_a_zero_model_box_takes_the_ladder_from_the_shape(parser, tmp_path):
+    loaded, model, details = _prepare(parser, fixtures.plate_with_hole_pattern(tmp_path))
+    expected = deflection_ladder(model.bbox_min, model.bbox_max)
+    model.bbox_min = model.bbox_max = (0.0, 0.0, 0.0)
+    plan = prepare_mesh(loaded, model, None, details)
+    assert [s.linear for s in plan.ladder] == pytest.approx([s.linear for s in expected])
+
+
+@requires_kernel
+def test_with_no_box_at_all_the_ladder_starts_at_a_tenth_of_a_mm(
+    parser, tmp_path, monkeypatch
+):
+    loaded, model, details = _prepare(parser, fixtures.plate_with_hole_pattern(tmp_path))
+    model.bbox_min = model.bbox_max = (0.0, 0.0, 0.0)
+    monkeypatch.setattr(occ, "add_to_bbox", lambda shape, box, use_triangulation=False: None)
+    plan = prepare_mesh(loaded, model, None, details)
+    assert [s.linear for s in plan.ladder] == pytest.approx([0.1, 0.2, 0.4, 0.8, 1.6])
+
+
+# -- mirrored instances --------------------------------------------------------
+
+
+def _located(shape, trsf):
+    return shape.Moved(fixtures._mod("TopLoc").TopLoc_Location(trsf), False)
+
+
+@requires_kernel
+def test_a_mirrored_copy_is_not_an_instance_of_the_original(parser):
+    gp = fixtures._mod("gp")
+    box = fixtures._box(0, 0, 0, 10, 20, 30)
+    mirror = gp.gp_Trsf()
+    mirror.SetMirror(gp.gp_Ax2(gp.gp_Pnt(-5, 0, 0), gp.gp_Dir(1, 0, 0)))
+    shift = gp.gp_Trsf()
+    shift.SetTranslation(gp.gp_Vec(0, 50, 0))
+    solids = [box, _located(box, mirror), _located(box, shift)]
+    assert solids[1].IsPartner(box) and solids[2].IsPartner(box)
+    loaded = LoadedModel(occ.make_compound(solids), "lr.step", "STEP", 0, "0" * 64, "")
+    model = TopologyAnalyzer(parser.config).build(loaded.shape)
+    details = [
+        d.model_dump(mode="json")
+        for d in MachiningAnalysisService(parser.config)._face_details(model)
+    ]
+    plan = prepare_mesh(loaded, model, None, details)
+    assert len(plan.solids) == 3
+    assert plan.instances == [0, 1, 0]

@@ -359,7 +359,9 @@ An invalid override is logged and ignored rather than taking the service down.
 | 415 | `UNSUPPORTED_FORMAT` | Extension not STEP/IGES/BREP — rejected before any bytes are read |
 | 422 | `NO_SOLID_GEOMETRY` | Surfaces or shells but no closed solid |
 | 422 | `MODEL_TOO_COMPLEX` | Above `max_faces` |
+| 413 | `MESH_TOO_LARGE` | `/mesh` only: above `mesh_max_bytes` even at the coarsest deflection |
 | 500 | `ANALYSIS_FAILED` | Unexpected failure |
+| 500 | `MESH_FAILED` | `/mesh` only: unexpected failure |
 | 503 | `CAD_KERNEL_UNAVAILABLE` | No OpenCASCADE binding installed |
 
 Every error body follows `MachiningErrorResponse`:

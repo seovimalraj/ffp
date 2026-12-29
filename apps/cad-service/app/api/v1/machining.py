@@ -7,6 +7,7 @@ to :mod:`app.machining`, and guarantees the temporary file is removed. All geome
 from __future__ import annotations
 
 import logging
+import time
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
@@ -15,8 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ...machining import occ
 from ...machining.config import get_machining_config
-from ...machining.fingerprint import face_fingerprint
-from ...machining.mesh import MESH_VERSION, build_mesh, deflection_ladder
+from ...machining.mesh import MESH_VERSION, mesh_within_limit, prepare_mesh
 from ...machining.openapi import error_responses, mesh_responses, success_responses
 from ...machining.parser import (
     SUPPORTED_FORMATS,
@@ -35,7 +35,7 @@ from ...machining.schemas import (
     MachiningErrorResponse,
     UnitSystem,
 )
-from ...machining.service import MachiningAnalysisService, analyze_machining
+from ...machining.service import analyze_machining, fingerprint_face_details
 from ...machining.topology import TopologyAnalyzer
 
 logger = logging.getLogger(__name__)
@@ -355,33 +355,52 @@ async def mesh_endpoint(
     try:
         temp_path, size, digest = await parser.stream_upload_to_temp(file, filename)
 
-        glb, headers = await run_in_threadpool(
+        started = time.perf_counter()
+        outcome, headers, solid_count = await run_in_threadpool(
             _load_and_mesh, parser, temp_path, filename, size, digest
         )
+        seconds = time.perf_counter() - started
 
-        if len(glb) > config.mesh_max_bytes:
+        if outcome.glb is None:
+            # The only record of how large rejected models are in production.
+            logger.warning(
+                "MESH_TOO_LARGE for %s: at least %d bytes after %d of %d steps, "
+                "limit %d, %.2f s",
+                filename,
+                outcome.smallest_bytes,
+                outcome.steps_tried,
+                outcome.ladder_length,
+                config.mesh_max_bytes,
+                seconds,
+            )
             return _error(
                 413,
                 "MESH_TOO_LARGE",
                 (
-                    f"The mesh is {len(glb)} bytes at the coarsest deflection, "
-                    f"above the {config.mesh_max_bytes} byte limit."
+                    f"The mesh is at least {outcome.smallest_bytes} bytes even at "
+                    f"the coarsest deflection, above the {config.mesh_max_bytes} "
+                    "byte limit."
                 ),
                 {
                     "filename": filename,
-                    "size_bytes": len(glb),
+                    "size_bytes": outcome.smallest_bytes,
                     "limit_bytes": config.mesh_max_bytes,
+                    "steps_tried": outcome.steps_tried,
                 },
             )
 
         # "filename" is a reserved LogRecord attribute, so it is not in `extra`.
         logger.info(
-            "mesh complete for %s: %s faces, %s bytes",
+            "mesh complete for %s: %s faces, %d solids, %d bytes, step %d of %d, %.2f s",
             filename,
             headers["X-Face-Count"],
-            len(glb),
+            solid_count,
+            len(outcome.glb),
+            outcome.step + 1,
+            outcome.ladder_length,
+            seconds,
         )
-        return Response(content=glb, media_type="model/gltf-binary", headers=headers)
+        return Response(content=outcome.glb, media_type="model/gltf-binary", headers=headers)
 
     except CADParseError as exc:
         logger.info("mesh rejected: %s (%s)", exc.message, exc.code)
@@ -392,7 +411,7 @@ async def mesh_endpoint(
         logger.exception("meshing failed for %s", filename)
         return _error(
             500,
-            "ANALYSIS_FAILED",
+            "MESH_FAILED",
             f"Meshing failed unexpectedly: {type(exc).__name__}: {exc}",
             {"filename": filename},
         )
@@ -405,34 +424,31 @@ async def mesh_endpoint(
 
 
 def _load_and_mesh(parser, path, filename, size, digest):
-    """The GLB and its response headers.
+    """``(MeshOutcome, response headers, solid count)``.
 
-    Walks the deflection ladder until the GLB fits; when even the coarsest step
-    does not, that last GLB is returned for the caller to reject.
+    Walks the deflection ladder until the GLB fits; ``outcome.glb`` is None when
+    no step does, for the caller to reject.
     """
     config = parser.config
     loaded = parser.load(path, filename, size, digest)
     model = TopologyAnalyzer(config).build(loaded.shape)
-    # The same source as the analysis fingerprint, so the two are equal.
-    face_details = [
-        detail.model_dump(mode="json")
-        for detail in MachiningAnalysisService(config)._face_details(model)
-    ]
-    solids = list(occ.iter_unique_shapes(loaded.shape, occ.TopAbs_SOLID))
-    part_names = read_part_names(loaded.path, solids)
+    # The same function the analysis fingerprint comes from, so the two match.
+    face_details = fingerprint_face_details(model, config)
+    part_names = None
+    if loaded.file_format == "STEP":  # IGES and BREP carry no XCAF names
+        solids = list(occ.iter_unique_shapes(loaded.shape, occ.TopAbs_SOLID))
+        part_names = read_part_names(loaded.path, solids)
+    plan = prepare_mesh(loaded, model, part_names, face_details)
 
-    for deflection in deflection_ladder(model.bbox_min, model.bbox_max):
-        glb = build_mesh(loaded, model, part_names, deflection, face_details)
-        if len(glb) <= config.mesh_max_bytes:
-            break
+    outcome = mesh_within_limit(plan, config.mesh_max_bytes)
 
     headers = {
-        "X-Face-Fingerprint": face_fingerprint(face_details),
+        "X-Face-Fingerprint": plan.fingerprint,
         "X-Mesh-Version": str(MESH_VERSION),
         "X-Face-Count": str(len(model.faces)),
         "X-Source-Sha256": digest,
     }
-    return glb, headers
+    return outcome, headers, len(plan.solids)
 
 
 @router.get(
