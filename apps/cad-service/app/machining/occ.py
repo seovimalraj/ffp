@@ -18,6 +18,8 @@ import importlib
 import logging
 from typing import Any, Optional
 
+import numpy as np
+
 logger = logging.getLogger(__name__)
 
 #: Module roots probed in preference order.
@@ -256,6 +258,10 @@ def broken_symbols() -> list:
 (gp_Pnt, gp_Dir, gp_Vec, gp_Lin, gp_Ax1, gp_Pln, gp_XYZ) = _load(
     "gp", "gp_Pnt", "gp_Dir", "gp_Vec", "gp_Lin", "gp_Ax1", "gp_Pln", "gp_XYZ"
 )
+
+# --- tessellation ---------------------------------------------------------
+(BRepMesh_IncrementalMesh,) = _load("BRepMesh", "BRepMesh_IncrementalMesh")
+(TopLoc_Location,) = _load("TopLoc", "TopLoc_Location")
 
 # --- readers --------------------------------------------------------------
 (STEPControl_Reader,) = _load("STEPControl", "STEPControl_Reader")
@@ -553,3 +559,48 @@ def read_brep(shape: Any, path: str, builder: Any) -> Any:
     if fn is None:
         raise KernelUnavailable("BRepTools.Read unavailable in this binding")
     return fn(shape, path, builder)
+
+
+def mesh_shape(shape: Any, linear: float, angular: float, relative: bool) -> None:
+    """Triangulate every face of ``shape`` in place.
+
+    ``linear`` is the chord deflection (mm, or a fraction of edge size when
+    ``relative``), ``angular`` is in radians. The constructor performs the
+    meshing on both bindings, so no separate ``Perform()`` call is made.
+    """
+    require_symbol("BRepMesh_IncrementalMesh")(shape, linear, relative, angular, True)
+
+
+def face_triangles(face: Any) -> Optional[tuple]:
+    """Triangulation of one face of a meshed shape, or ``None`` if it has none.
+
+    Returns ``(positions, indices)``: float32 ``(N, 3)`` points in mm with the
+    face's location applied, and uint32 ``(M, 3)`` 0-based triangles wound so
+    that their normals point out of the material.
+    """
+    fn = _resolve_static((require_symbol("BRep_Tool"),), "Triangulation")
+    if fn is None:
+        raise KernelUnavailable("BRep_Tool.Triangulation unavailable in this binding")
+    location = require_symbol("TopLoc_Location")()
+    triangulation = fn(face, location)
+    if triangulation is None:
+        return None
+
+    nodes = [triangulation.Node(i) for i in range(1, triangulation.NbNodes() + 1)]
+    if not location.IsIdentity():
+        transform = location.Transformation()
+        nodes = [node.Transformed(transform) for node in nodes]
+    positions = np.array([(n.X(), n.Y(), n.Z()) for n in nodes], dtype=np.float32)
+
+    indices = np.array(
+        [
+            triangulation.Triangle(i).Get()
+            for i in range(1, triangulation.NbTriangles() + 1)
+        ],
+        dtype=np.uint32,
+    ).reshape(-1, 3) - np.uint32(1)
+    # Triangles follow the surface's own normal; a REVERSED face faces the
+    # other way, so swap two corners (the same test as faces.py).
+    if face.Orientation() == TopAbs_REVERSED:
+        indices = indices[:, [0, 2, 1]]
+    return positions, indices

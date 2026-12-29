@@ -1,0 +1,50 @@
+"""Per-face triangulation helpers in the OCC shim."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from app.machining import occ
+
+from . import fixtures
+from .conftest import requires_kernel
+
+pytestmark = requires_kernel
+
+
+def _faces(shape):
+    return [occ.to_face(f) for f in occ.iter_unique_shapes(shape, occ.TopAbs_FACE)]
+
+
+def test_box_faces_wind_outward():
+    box = fixtures._box(0, 0, 0, 10, 20, 30)
+    occ.mesh_shape(box, 0.1, 0.5, False)
+
+    faces = _faces(box)
+    # A box carries both orientations, so this exercises the REVERSED flip.
+    assert any(f.Orientation() == occ.TopAbs_REVERSED for f in faces)
+    for face in faces:
+        pos, tri = occ.face_triangles(face)
+        assert pos.dtype == np.float32 and pos.shape[1] == 3
+        assert tri.dtype == np.uint32 and tri.shape[1] == 3
+        assert tri.min() == 0 and tri.max() == len(pos) - 1
+        normal = np.cross(pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]])
+        outward = pos[tri].mean(axis=1) - np.array([5, 10, 15])
+        assert (np.einsum("ij,ij->i", normal, outward) > 0).all()
+
+
+def test_location_is_applied():
+    gp = fixtures._mod("gp")
+    trsf = gp.gp_Trsf()
+    trsf.SetTranslation(gp.gp_Vec(100, 0, 0))
+    location = fixtures._mod("TopLoc").TopLoc_Location(trsf)
+    moved = fixtures._box(0, 0, 0, 10, 20, 30).Moved(location)
+    occ.mesh_shape(moved, 0.1, 0.5, False)
+
+    xs = np.concatenate([occ.face_triangles(f)[0][:, 0] for f in _faces(moved)])
+    assert xs.min() >= 99.999 and xs.max() <= 110.001
+
+
+def test_untriangulated_face_returns_none():
+    box = fixtures._box(0, 0, 0, 10, 20, 30)
+    assert occ.face_triangles(_faces(box)[0]) is None
