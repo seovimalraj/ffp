@@ -67,3 +67,15 @@ def test_mirrored_location_still_winds_outward():
         normal = np.cross(pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]])
         outward = pos[tri].mean(axis=1) - np.array([-5, 10, 15])
         assert (np.einsum("ij,ij->i", normal, outward) > 0).all()
+
+
+def test_remeshing_coarser_replaces_the_finer_triangulation():
+    gp = fixtures._mod("gp")
+    sphere = fixtures._mod("BRepPrimAPI").BRepPrimAPI_MakeSphere(gp.gp_Pnt(0, 0, 0), 50.0).Shape()
+
+    def triangle_count(linear):
+        occ.mesh_shape(sphere, linear, 0.5, False)
+        return sum(len(occ.face_triangles(f)[1]) for f in _faces(sphere))
+
+    fine = triangle_count(0.01)
+    assert triangle_count(5.0) < fine

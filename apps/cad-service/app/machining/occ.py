@@ -568,6 +568,12 @@ def mesh_shape(shape: Any, linear: float, angular: float, relative: bool) -> Non
     ``relative``), ``angular`` is in radians. The constructor performs the
     meshing on both bindings, so no separate ``Perform()`` call is made.
     """
+    # OCCT keeps an existing triangulation that is finer than the one asked for,
+    # so without this a coarser re-mesh of the same shape changes nothing.
+    clean = _resolve_static((breptools, BRepTools), "Clean")
+    if clean is None:
+        raise KernelUnavailable("BRepTools.Clean unavailable in this binding")
+    clean(shape)
     require_symbol("BRepMesh_IncrementalMesh")(shape, linear, relative, angular, True)
 
 
