@@ -167,14 +167,25 @@ class MachiningAnalysisService:
             lambda: summarize_surfaces(model),
             default=response.surface_summary,
         )
+        if options.include_face_details:
+            response.face_details = self._face_details(model)
         # The fingerprint is taken whether or not the faces are returned, from
         # the same list, so it can be recomputed from stored face_details.
-        face_details = self._face_details(model)
-        response.face_fingerprint = face_fingerprint(
-            [detail.model_dump(mode="json") for detail in face_details]
+        # When they were not asked for, a failure here only loses the
+        # fingerprint.
+        response.face_fingerprint = self._stage(
+            "face_fingerprint",
+            timings,
+            warnings,
+            lambda: face_fingerprint(
+                detail.model_dump(mode="json")
+                for detail in (
+                    response.face_details
+                    if options.include_face_details
+                    else self._face_details(model)
+                )
+            ),
         )
-        if options.include_face_details:
-            response.face_details = face_details
         if options.include_topology_entities:
             response.topology_entities = self._stage(
                 "topology_entities",

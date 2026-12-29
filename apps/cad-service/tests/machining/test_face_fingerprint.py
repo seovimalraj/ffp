@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+import pytest
+
 from app.machining.fingerprint import face_fingerprint
+from app.machining.service import MachiningAnalysisService
 
 from .conftest import requires_kernel
 from .fixtures import plate_with_hole_pattern
@@ -68,3 +71,36 @@ def test_fingerprint_is_the_same_in_imperial_units(analyze, tmp_path):
     metric = analyze(path)
     imperial = analyze(path, unit_system="imperial")
     assert imperial["face_fingerprint"] == metric["face_fingerprint"]
+
+
+def _break_face_details(monkeypatch):
+    def _raise(self, model):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(MachiningAnalysisService, "_face_details", _raise)
+
+
+@requires_kernel
+def test_fingerprint_failure_does_not_fail_a_request_without_face_details(
+    analyze, tmp_path, monkeypatch
+):
+    path = plate_with_hole_pattern(tmp_path)
+    _break_face_details(monkeypatch)
+    payload = analyze(path, include_face_details=False)
+    assert payload["success"] is True
+    assert payload["face_fingerprint"] is None
+    assert any(
+        warning["code"] == "DETECTOR_FAILED"
+        and warning["detail"] == {"stage": "face_fingerprint"}
+        for warning in payload["warnings"]
+    )
+
+
+@requires_kernel
+def test_face_details_failure_still_raises_when_they_were_asked_for(
+    analyze, tmp_path, monkeypatch
+):
+    path = plate_with_hole_pattern(tmp_path)
+    _break_face_details(monkeypatch)
+    with pytest.raises(RuntimeError, match="boom"):
+        analyze(path, include_face_details=True)
