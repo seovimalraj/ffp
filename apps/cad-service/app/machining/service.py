@@ -38,6 +38,7 @@ from .detectors import (
     ThreadDetector,
 )
 from .faces import summarize_surfaces, to_surface_type_enum
+from .fingerprint import face_fingerprint
 from .parser import CADParser, LoadedModel
 from .patterns import PatternDetector
 from .pmi import PMIExtractor, thread_name_candidates
@@ -166,8 +167,14 @@ class MachiningAnalysisService:
             lambda: summarize_surfaces(model),
             default=response.surface_summary,
         )
+        # The fingerprint is taken whether or not the faces are returned, from
+        # the same list, so it can be recomputed from stored face_details.
+        face_details = self._face_details(model)
+        response.face_fingerprint = face_fingerprint(
+            [detail.model_dump(mode="json") for detail in face_details]
+        )
         if options.include_face_details:
-            response.face_details = self._face_details(model)
+            response.face_details = face_details
         if options.include_topology_entities:
             response.topology_entities = self._stage(
                 "topology_entities",

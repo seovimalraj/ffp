@@ -1013,6 +1013,13 @@ class MachiningAnalysisResponse(BaseModel):
             "list is large for real parts."
         ),
     )
+    face_fingerprint: Optional[str] = Field(
+        default=None,
+        description=(
+            "SHA-256 over every face's id, type, area and centroid, always in "
+            "mm. Pairs this analysis with a mesh of the same model."
+        ),
+    )
 
     features: FeatureCollection = Field(default_factory=FeatureCollection)
     feature_patterns: List[FeaturePattern] = Field(default_factory=list)
