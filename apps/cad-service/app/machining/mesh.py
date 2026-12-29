@@ -164,6 +164,11 @@ def build_mesh(
         displays = [f"Part {k + 1}" for k in range(len(solids))]
         raws: list[Optional[str]] = [None] * len(solids)
     else:
+        if len(part_names) != len(solids):
+            raise ValueError(
+                f"{len(part_names)} part names for {len(solids)} solids; "
+                "read_part_names must return one per solid"
+            )
         displays = [name.display for name in part_names]
         raws = [name.raw for name in part_names]
     instances = _instance_of(solids, raws)

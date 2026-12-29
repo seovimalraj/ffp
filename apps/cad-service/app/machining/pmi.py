@@ -50,6 +50,48 @@ _GDT_RE = re.compile(
 )
 
 
+def new_xcaf_document() -> Any:
+    """Create an "MDTV-XCAF" TDocStd_Document across binding signature differences."""
+    try:
+        return occ.TDocStd_Document(occ.TCollection_ExtendedString("MDTV-XCAF"))
+    except Exception:
+        return occ.TDocStd_Document("MDTV-XCAF")
+
+
+def read_xcaf_document(
+    path: str,
+    *,
+    colors: bool = True,
+    materials: bool = True,
+    gdt: bool = True,
+    millimetres: bool = False,
+) -> Optional[Any]:
+    """Read a STEP file into a fresh XCAF document; None when the read fails.
+
+    Returns None when the kernel lacks XCAF or the reader does not finish;
+    kernel exceptions propagate so each caller decides how to log them.
+    ``millimetres`` pins ``xstep.cascade.unit`` like the analysis parser does.
+    """
+    if occ.STEPCAFControl_Reader is None or occ.TDocStd_Document is None:
+        return None
+    doc = new_xcaf_document()
+    reader = occ.STEPCAFControl_Reader()
+    reader.SetNameMode(True)
+    reader.SetColorMode(colors)
+    reader.SetMatMode(materials)
+    if gdt and hasattr(reader, "SetGDTMode"):
+        reader.SetGDTMode(True)
+    if millimetres:
+        occ.set_static_cval("xstep.cascade.unit", "MM")
+
+    status = reader.ReadFile(path)
+    if status != occ.IFSelect_RetDone:
+        return None
+    if not reader.Transfer(doc):
+        return None
+    return doc
+
+
 class PMIExtractor:
     """Reads declared metadata without ever inferring it from geometry."""
 
@@ -172,21 +214,9 @@ class PMIExtractor:
         warnings: List[AnalysisWarning],
     ) -> None:
         """Pull structured names and materials from the XCAF document tree."""
-        if occ.STEPCAFControl_Reader is None or occ.TDocStd_Document is None:
-            return
         try:
-            doc = self._new_document()
-            reader = occ.STEPCAFControl_Reader()
-            reader.SetNameMode(True)
-            reader.SetColorMode(True)
-            reader.SetMatMode(True)
-            if hasattr(reader, "SetGDTMode"):
-                reader.SetGDTMode(True)
-
-            status = reader.ReadFile(path)
-            if status != occ.IFSelect_RetDone:
-                return
-            if not reader.Transfer(doc):
+            doc = read_xcaf_document(path)
+            if doc is None:
                 return
 
             names = self._collect_names(doc)
@@ -203,13 +233,6 @@ class PMIExtractor:
                 entries.append(PMIEntry(key="material", value=material))
         except Exception as exc:
             logger.info("XCAF metadata extraction skipped: %s", exc)
-
-    def _new_document(self) -> Any:
-        """Create a TDocStd_Document across binding signature differences."""
-        try:
-            return occ.TDocStd_Document(occ.TCollection_ExtendedString("MDTV-XCAF"))
-        except Exception:
-            return occ.TDocStd_Document("MDTV-XCAF")
 
     def _collect_names(self, doc: Any) -> List[str]:
         """Names attached to free shapes and their sub-components."""

@@ -272,7 +272,9 @@ def broken_symbols() -> list:
 # --- STEP metadata / PMI (XCAF) ------------------------------------------
 (STEPCAFControl_Reader,) = _load("STEPCAFControl", "STEPCAFControl_Reader")
 (TDocStd_Document,) = _load("TDocStd", "TDocStd_Document")
-(XCAFDoc_DocumentTool,) = _load("XCAFDoc", "XCAFDoc_DocumentTool")
+(XCAFDoc_DocumentTool, XCAFDoc_ShapeTool) = _load(
+    "XCAFDoc", "XCAFDoc_DocumentTool", "XCAFDoc_ShapeTool"
+)
 (TDF_LabelSequence, TDF_Label) = _load("TDF", "TDF_LabelSequence", "TDF_Label")
 (TDataStd_Name,) = _load("TDataStd", "TDataStd_Name")
 (TCollection_ExtendedString, TCollection_AsciiString) = _load(
@@ -319,6 +321,21 @@ def _resolve_static(holders: tuple, *names: str):
                 if fn is not None:
                     return fn
     return None
+
+
+def static_method(holder: Any, name: str):
+    """A class's static method, preferring OCP's ``_s`` spelling.
+
+    :func:`_resolve_static` tries the bare name first, which is wrong where OCP
+    keeps an *instance* method under the bare name next to the static one
+    (``TDataStd_Name.Set`` vs ``Set_s``). Raises when neither exists.
+    """
+    fn = getattr(holder, f"{name}_s", None) if holder is not None else None
+    if fn is None and holder is not None:
+        fn = getattr(holder, name, None)
+    if fn is None:
+        raise KernelUnavailable(f"{getattr(holder, '__name__', holder)}.{name} unavailable")
+    return fn
 
 
 def _call_gprop(name: str, shape: Any, props: Any) -> None:
