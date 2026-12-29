@@ -587,3 +587,87 @@ def sleeve_with_internal_groove(tmp_path: Path) -> str:
     shape = _cut(_cylinder(0, 0, 0, 25.0, 60.0), _cylinder(0, 0, -5, 15.0, 70.0))
     shape = _cut(shape, _cut(_cylinder(0, 0, 28, 18.0, 5.0), _cylinder(0, 0, 28, 15.0, 5.0)))
     return _write_step(shape, tmp_path / "sleeve_with_internal_groove.step")
+
+
+# ---------------------------------------------------------------------------
+# Assemblies (face-linked mesh)
+
+_BOLT_X = (20.0, 50.0, 80.0)
+
+
+def _plate_and_bolt():
+    """A 100 x 60 x 10 plate and one Ø6 x 20 bolt standing at the origin."""
+    return _box(0, 0, 0, 100, 60, 10), _cylinder(0, 0, 0, 3.0, 20.0)
+
+
+def _bolt_location(x: float):
+    trsf = _gp.gp_Trsf()
+    trsf.SetTranslation(_gp.gp_Vec(x, 30.0, 10.0))
+    return _mod("TopLoc").TopLoc_Location(trsf)
+
+
+def _static(holder, name: str):
+    # OCP keeps an instance method under the bare name (TDataStd_Name.Set) next
+    # to the static one, so the "_s" spelling must win when it exists.
+    return getattr(holder, f"{name}_s", None) or getattr(holder, name)
+
+
+def _xcaf_document():
+    doc = _mod("TDocStd").TDocStd_Document(
+        _mod("TCollection").TCollection_ExtendedString("MDTV-XCAF")
+    )
+    tool = _static(_mod("XCAFDoc").XCAFDoc_DocumentTool, "ShapeTool")(doc.Main())
+    return doc, tool
+
+
+def _set_name(label, name: str) -> None:
+    _static(_mod("TDataStd").TDataStd_Name, "Set")(
+        label, _mod("TCollection").TCollection_ExtendedString(name)
+    )
+
+
+def _write_xcaf(doc, path: Path) -> str:
+    writer = _mod("STEPCAFControl").STEPCAFControl_Writer()
+    writer.Transfer(doc, _step.STEPControl_StepModelType.STEPControl_AsIs)
+    writer.Write(str(path))
+    return str(path)
+
+
+def assembly_with_repeated_bolts(tmp_path: Path) -> str:
+    """A plate plus one bolt shape used three times (x = 20, 50, 80), no names.
+
+    The bolts share one TShape through ``Moved``; whether the plain STEP writer
+    and reader keep that sharing is up to OCCT.
+    """
+    plate, bolt = _plate_and_bolt()
+    parts = [plate] + [bolt.Moved(_bolt_location(x)) for x in _BOLT_X]
+    return _write_step(occ.make_compound(parts), tmp_path / "assembly_with_repeated_bolts.step")
+
+
+def named_assembly(tmp_path: Path) -> str:
+    """The same plate and bolts written through XCAF with product names.
+
+    "Fixture" holds "Base Plate" once and "Bolt M6" three times.
+    """
+    plate, bolt = _plate_and_bolt()
+    doc, tool = _xcaf_document()
+    bolt_label = tool.AddShape(bolt, False)
+    _set_name(bolt_label, "Bolt M6")
+    plate_label = tool.AddShape(plate, False)
+    _set_name(plate_label, "Base Plate")
+    top = tool.NewShape()
+    tool.AddComponent(top, plate_label, _mod("TopLoc").TopLoc_Location())
+    for x in _BOLT_X:
+        tool.AddComponent(top, bolt_label, _bolt_location(x))
+    tool.UpdateAssemblies()
+    _set_name(top, "Fixture")
+    return _write_xcaf(doc, tmp_path / "named_assembly.step")
+
+
+def flat_multibody_named(tmp_path: Path) -> str:
+    """One product "Bracket" whose shape is two separated boxes, not an assembly."""
+    shape = occ.make_compound([_box(0, 0, 0, 20, 20, 20), _box(50, 0, 0, 20, 20, 20)])
+    doc, tool = _xcaf_document()
+    label = tool.AddShape(shape, False)
+    _set_name(label, "Bracket")
+    return _write_xcaf(doc, tmp_path / "flat_multibody_named.step")
