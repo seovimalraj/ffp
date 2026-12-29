@@ -48,3 +48,22 @@ def test_location_is_applied():
 def test_untriangulated_face_returns_none():
     box = fixtures._box(0, 0, 0, 10, 20, 30)
     assert occ.face_triangles(_faces(box)[0]) is None
+
+
+def test_mirrored_location_still_winds_outward():
+    gp = fixtures._mod("gp")
+    trsf = gp.gp_Trsf()
+    # Mirror about the YZ plane: x -> -x.
+    trsf.SetMirror(gp.gp_Ax2(gp.gp_Pnt(0, 0, 0), gp.gp_Dir(1, 0, 0)))
+    assert trsf.IsNegative()
+    location = fixtures._mod("TopLoc").TopLoc_Location(trsf)
+    # OCCT 7.6+ refuses a negative-scale location unless told not to.
+    mirrored = fixtures._box(0, 0, 0, 10, 20, 30).Moved(location, False)
+    occ.mesh_shape(mirrored, 0.1, 0.5, False)
+
+    for face in _faces(mirrored):
+        pos, tri = occ.face_triangles(face)
+        assert pos[:, 0].min() >= -10.001 and pos[:, 0].max() <= 0.001
+        normal = np.cross(pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]])
+        outward = pos[tri].mean(axis=1) - np.array([-5, 10, 15])
+        assert (np.einsum("ij,ij->i", normal, outward) > 0).all()

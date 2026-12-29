@@ -587,9 +587,11 @@ def face_triangles(face: Any) -> Optional[tuple]:
         return None
 
     nodes = [triangulation.Node(i) for i in range(1, triangulation.NbNodes() + 1)]
+    mirrored = False
     if not location.IsIdentity():
         transform = location.Transformation()
         nodes = [node.Transformed(transform) for node in nodes]
+        mirrored = transform.IsNegative()
     positions = np.array([(n.X(), n.Y(), n.Z()) for n in nodes], dtype=np.float32)
 
     indices = np.array(
@@ -599,8 +601,9 @@ def face_triangles(face: Any) -> Optional[tuple]:
         ],
         dtype=np.uint32,
     ).reshape(-1, 3) - np.uint32(1)
-    # Triangles follow the surface's own normal; a REVERSED face faces the
-    # other way, so swap two corners (the same test as faces.py).
-    if face.Orientation() == TopAbs_REVERSED:
+    # Triangles follow the surface's own normal. A REVERSED face (the same test
+    # as faces.py) and a mirroring location each flip it, so swap two corners
+    # when exactly one of them holds.
+    if (face.Orientation() == TopAbs_REVERSED) != mirrored:
         indices = indices[:, [0, 2, 1]]
     return positions, indices
