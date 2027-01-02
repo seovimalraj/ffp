@@ -177,6 +177,30 @@ class TopologyAnalyzer:
                     pair = (a, b) if a <= b else (b, a)
                     model.shared_edges.setdefault(pair, []).append(index)
 
+        self._mark_outer_edges(model, edges, edge_order)
+
+    def _mark_outer_edges(
+        self, model: ShapeModel, edges: occ.ShapeIndex, edge_order: List[int]
+    ) -> None:
+        """Record which of each planar face's edges form its outer boundary."""
+        index_of = {key: index for index, key in enumerate(edge_order, start=1)}
+        for face_id, face in model._occ_faces.items():
+            record = model.faces[face_id]
+            if record.surface_type != "PLANE":
+                continue
+            try:
+                wire = occ.outer_wire(face)
+                if wire is None:
+                    continue
+                record.outer_edge_ids = sorted(
+                    {
+                        index_of[edges.identify(occ.to_edge(raw))]
+                        for raw in occ.iter_shapes(wire, occ.TopAbs_EDGE)
+                    }
+                )
+            except Exception as exc:
+                logger.debug("Outer boundary of face %s unavailable: %s", face_id, exc)
+
     def _classify_edge(self, edge: Any, edge_id: int) -> EdgeRecord:
         record = EdgeRecord(id=edge_id)
         try:

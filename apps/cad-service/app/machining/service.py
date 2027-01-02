@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 from . import occ
 from .accessibility import AccessibilityAnalyzer, SetupAnalyzer
 from .complexity import ComplexityIndicatorBuilder, ThinWallAnalyzer
+from .face_classes import classify_faces
 from .config import MachiningConfig, get_machining_config
 from .constraints import MachiningComplexityAnalyzer
 from .detectors import (
@@ -34,6 +35,7 @@ from .detectors import (
     FilletDetector,
     HoleDetector,
     PocketDetector,
+    ThroughPocketDetector,
     SlotDetector,
     ThreadDetector,
 )
@@ -87,6 +89,7 @@ class MachiningAnalysisService:
         self.hole_detector = HoleDetector(self.config)
         self.pocket_detector = PocketDetector(self.config)
         self.slot_detector = SlotDetector(self.config)
+        self.through_pocket_detector = ThroughPocketDetector(self.config)
         self.boss_detector = BossDetector(self.config)
         self.groove_detector = GrooveDetector(self.config)
         self.face_groove_detector = FaceGrooveDetector(self.config)
@@ -209,6 +212,16 @@ class MachiningAnalysisService:
                 fillet_summary=features.fillet_summary,
                 chamfer_summary=features.chamfer_summary,
             )
+
+        response.machined_faces = (
+            self._stage(
+                "machined_faces",
+                timings,
+                warnings,
+                lambda: classify_faces(model, features, self.config),
+            )
+            or []
+        )
 
         response.feature_patterns = (
             self._stage(
@@ -356,9 +369,22 @@ class MachiningAnalysisService:
         )
         slot_candidates, pocket_candidates = self.slot_detector.split(candidates)
 
+        through_candidates = (
+            self._stage(
+                "through_pockets",
+                timings,
+                warnings,
+                lambda: self.through_pocket_detector.find_candidates(model),
+            )
+            or []
+        )
+
         features.pockets = (
             self._stage(
-                "pockets", timings, warnings, lambda: self.pocket_detector.build(pocket_candidates)
+                "pockets",
+                timings,
+                warnings,
+                lambda: self.pocket_detector.build(pocket_candidates + through_candidates),
             )
             or []
         )

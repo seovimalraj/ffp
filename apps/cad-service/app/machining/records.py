@@ -94,6 +94,9 @@ class FaceRecord:
     reversed_orientation: bool = False
 
     edge_ids: List[int] = field(default_factory=list)
+    #: The subset of ``edge_ids`` on the outer boundary, as opposed to the rim of
+    #: a hole or an island inside the face. Empty when the kernel cannot say.
+    outer_edge_ids: List[int] = field(default_factory=list)
     solid_index: int = 0
 
     # Set by detectors so later stages know what has already been claimed.

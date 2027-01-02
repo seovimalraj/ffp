@@ -8,6 +8,7 @@ them touch HTTP, and none of them make cost or process decisions.
 from .holes import HoleDetector
 from .pockets import PocketDetector
 from .slots import SlotDetector
+from .through_pockets import ThroughPocketDetector
 from .bosses import BossDetector
 from .grooves import GrooveDetector
 from .face_grooves import FaceGrooveDetector
@@ -18,6 +19,7 @@ __all__ = [
     "HoleDetector",
     "PocketDetector",
     "SlotDetector",
+    "ThroughPocketDetector",
     "BossDetector",
     "GrooveDetector",
     "FaceGrooveDetector",
