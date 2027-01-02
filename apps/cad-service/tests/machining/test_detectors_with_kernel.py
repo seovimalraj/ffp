@@ -8,7 +8,13 @@ kernel is installed.
 from __future__ import annotations
 
 import math
+from pathlib import Path
+
 import pytest
+
+from app.machining.detectors.shared import local_normal
+from app.machining.records import CONE
+from app.machining.topology import TopologyAnalyzer
 
 from . import fixtures
 from .conftest import requires_kernel
@@ -402,6 +408,43 @@ class TestFilletDetector:
     def test_a_plain_block_has_no_blends(self, analyze, step_dir):
         features = analyze(fixtures.block_with_pocket(step_dir))["features"]
         assert features["fillets"] == []
+        assert features["chamfers"] == []
+
+
+class TestChamferDetector:
+    def test_a_chamfer_on_a_round_edge_is_found(self, analyze, step_dir):
+        features = analyze(fixtures.chamfered_disc(step_dir))["features"]
+        (chamfer,) = features["chamfers"]
+        assert chamfer["angle_deg"] == pytest.approx(45.0)
+        assert chamfer["size_mm"] == pytest.approx(math.sqrt(2), abs=1e-3)  # the band's width
+        assert chamfer["status"] == "resolved"
+        assert features["chamfer_summary"]["count"] == 1
+
+    def test_a_round_chamfer_cut_into_arcs_is_one_chamfer(self, analyze, step_dir):
+        (chamfer,) = analyze(fixtures.chamfered_disc_in_arcs(step_dir))["features"]["chamfers"]
+        assert len(chamfer["face_ids"]) == 4
+        # The whole circle at the middle of the band, not one arc of it.
+        assert chamfer["length_mm"] == pytest.approx(2 * math.pi * 19.5, rel=1e-3)
+
+    def test_a_wide_taper_is_not_a_chamfer(self, analyze, step_dir):
+        assert analyze(fixtures.tapered_disc(step_dir))["features"]["chamfers"] == []
+
+    def test_a_cone_faces_along_its_slope(self, step_dir, config, parser):
+        # The band round the top of the disc looks out and up, half of each.
+        path = Path(fixtures.chamfered_disc(step_dir))
+        loaded = parser.load(str(path), path.name, path.stat().st_size, "x")
+        model = TopologyAnalyzer(config).build(loaded.shape)
+        (cone,) = [f for f in model.faces.values() if f.surface_type == CONE]
+        x, y, z = local_normal(cone, (20.0, 0.0, 9.0))
+        assert (x, y, z) == pytest.approx((math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-6)
+
+    def test_a_pointed_tip_is_not_a_chamfer(self, analyze, step_dir):
+        # The point meets one surface only, however many arcs the file cuts it into.
+        assert analyze(fixtures.pin_with_flat_point_in_arcs(step_dir))["features"]["chamfers"] == []
+
+    def test_a_countersink_belongs_to_its_hole(self, analyze, step_dir):
+        features = analyze(fixtures.block_with_countersunk_hole(step_dir))["features"]
+        assert features["holes"][0]["has_countersink"] is True
         assert features["chamfers"] == []
 
 

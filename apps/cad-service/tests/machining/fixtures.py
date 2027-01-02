@@ -152,6 +152,59 @@ def filleted_block(tmp_path: Path) -> str:
     return _write_step(shape, tmp_path / "filleted_block.step")
 
 
+def _chamfered_disc():
+    """A 40 mm disc, 10 thick, with a 1 x 45 deg chamfer round its top edge."""
+    disc = _cylinder(0, 0, 0, 20.0, 10.0)
+    maker = _fillet.BRepFilletAPI_MakeChamfer(disc)
+    explorer = _explorer.TopExp_Explorer(disc, _abs.TopAbs_ShapeEnum.TopAbs_EDGE)
+    while explorer.More():
+        edge = occ.to_edge(explorer.Current())
+        curve = occ.BRepAdaptor_Curve(edge)
+        middle = curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2)
+        if abs(middle.Z() - 10.0) < 1e-6 and math.hypot(middle.X(), middle.Y()) > 19.0:
+            maker.Add(1.0, edge)
+            break
+        explorer.Next()
+    return maker.Shape()
+
+
+def chamfered_disc(tmp_path: Path) -> str:
+    return _write_step(_chamfered_disc(), tmp_path / "chamfered_disc.step")
+
+
+def chamfered_disc_in_arcs(tmp_path: Path) -> str:
+    """The same disc with every closed face cut into four, as many CAD systems export it."""
+    divide = _mod("ShapeUpgrade").ShapeUpgrade_ShapeDivideClosed(_chamfered_disc())
+    divide.SetNbSplitPoints(3)
+    divide.Perform()
+    return _write_step(divide.Result(), tmp_path / "chamfered_disc_in_arcs.step")
+
+
+def tapered_disc(tmp_path: Path) -> str:
+    """A cone 18 mm along its slant: a taper, far too wide to be a chamfer."""
+    frame = _gp.gp_Ax2(_gp.gp_Pnt(0, 0, 0), _gp.gp_Dir(0, 0, 1))
+    shape = _prim.BRepPrimAPI_MakeCone(frame, 20.0, 10.0, 15.0).Shape()
+    return _write_step(shape, tmp_path / "tapered_disc.step")
+
+
+def pin_with_flat_point_in_arcs(tmp_path: Path) -> str:
+    """A 6 mm pin ending in a shallow point, every closed face cut into four."""
+    frame = _gp.gp_Ax2(_gp.gp_Pnt(0, 0, 10), _gp.gp_Dir(0, 0, 1))
+    point = _prim.BRepPrimAPI_MakeCone(frame, 3.0, 0.0, 3.0 / math.tan(math.radians(72))).Shape()
+    divide = _mod("ShapeUpgrade").ShapeUpgrade_ShapeDivideClosed(_fuse(_cylinder(0, 0, 0, 3.0, 10.0), point))
+    divide.SetNbSplitPoints(3)
+    divide.Perform()
+    return _write_step(divide.Result(), tmp_path / "pin_with_flat_point_in_arcs.step")
+
+
+def block_with_countersunk_hole(tmp_path: Path) -> str:
+    """A 6 mm through hole with a 90 deg countersink to 10 mm at the top."""
+    frame = _gp.gp_Ax2(_gp.gp_Pnt(20, 20, 8), _gp.gp_Dir(0, 0, 1))
+    sink = _prim.BRepPrimAPI_MakeCone(frame, 3.0, 5.0, 2.0).Shape()
+    shape = _cut(_cut(_box(0, 0, 0, 40, 40, 10), _cylinder(20, 20, -1, 3.0, 12.0)), sink)
+    return _write_step(shape, tmp_path / "block_with_countersunk_hole.step")
+
+
 def _is_vertical_edge(edge) -> bool:
     """True for a straight edge running along Z."""
     try:

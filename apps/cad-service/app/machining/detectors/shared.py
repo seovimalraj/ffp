@@ -121,6 +121,9 @@ def local_normal(face: FaceRecord, point: Vec) -> Optional[Vec]:
         radial = normalize(sub(to_point, scale(face.axis, axial)))
         if radial == (0.0, 0.0, 0.0):
             return None
+        if face.radial_slope:
+            # A cone leans: its normal has a part along the axis too.
+            radial = normalize(sub(radial, scale(face.axis, face.radial_slope)))
         return scale(radial, -1.0) if face.is_internal else radial
     return None
 

@@ -84,6 +84,8 @@ class FaceRecord:
     radius_mm: Optional[float] = None
     minor_radius_mm: Optional[float] = None
     cone_half_angle_deg: Optional[float] = None
+    # Cones: radius gained per mm along ``axis``. Signed, which the half angle is not.
+    radial_slope: Optional[float] = None
     angular_span_deg: Optional[float] = None
     axial_extent_mm: Optional[float] = None
 

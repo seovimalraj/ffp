@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 from ..config import MachiningConfig
 from ..records import CONE, CYLINDER, PLANE, TORUS, FaceRecord, ShapeModel
@@ -125,6 +125,25 @@ class FilletDetector:
         )
 
 
+def _surface_of(face: FaceRecord) -> tuple:
+    """The same for every face cut from one underlying surface."""
+
+    def rounded(vector):
+        return None if vector is None else tuple(round(v, 4) for v in vector)
+
+    return (
+        face.surface_type,
+        rounded(face.axis_location),
+        None if face.radius_mm is None else round(face.radius_mm, 4),
+        None if face.cone_half_angle_deg is None else round(face.cone_half_angle_deg, 4),
+        rounded(face.normal) if face.surface_type == PLANE else None,
+        # Two parallel planes differ in where they sit along their normal.
+        round(sum(c * n for c, n in zip(face.centroid, face.normal)), 4)
+        if face.surface_type == PLANE and face.normal is not None
+        else None,
+    )
+
+
 class ChamferDetector:
     """Finds narrow angled bands between two faces."""
 
@@ -167,7 +186,80 @@ class ChamferDetector:
                     ),
                 )
             )
+        self._add_conical(model, features)
         return features
+
+    # -- round edges -------------------------------------------------------
+
+    def _add_conical(self, model: ShapeModel, features: List[ChamferFeature]) -> None:
+        """A chamfer on a round edge is a narrow cone band between two surfaces.
+
+        One cone cut into arcs is one chamfer. A cone a hole has claimed is that
+        hole's countersink and is left to it.
+        """
+        for faces in self._cone_bands(model):
+            half_angle = faces[0].cone_half_angle_deg or 0.0
+            if not self.config.chamfer_min_angle_deg <= half_angle <= self.config.chamfer_max_angle_deg:
+                continue
+            # The width along the slant, which is what the flat bands report.
+            width = max(f.axial_extent_mm or 0.0 for f in faces) / math.cos(math.radians(half_angle))
+            if width <= 0 or width > self.config.chamfer_max_width_mm:
+                continue
+            length = sum(f.area_mm2 for f in faces) / width
+            if length <= 0 or width / length > self.config.chamfer_max_aspect_for_band:
+                continue
+            members = {f.id for f in faces}
+            angled = {
+                neighbor.id: neighbor
+                for face in faces
+                for neighbor in model.neighbors(face.id)
+                if neighbor.id not in members and not is_tangent_across(model, face, neighbor, self.config)
+            }
+            # It bridges two surfaces; arcs of one surface are still one side.
+            if len({_surface_of(neighbor) for neighbor in angled.values()}) < 2:
+                continue
+            features.append(
+                ChamferFeature(
+                    id=feature_id("CHAMFER", len(features) + 1),
+                    size_mm=width,
+                    angle_deg=half_angle,
+                    edge_count=len(angled),
+                    length_mm=length,
+                    position=Vector3.from_tuple(faces[0].centroid),
+                    face_ids=sorted(members),
+                    status=FeatureStatus.RESOLVED,
+                    detection=Detection(
+                        method=DetectionMethod.ADJACENCY,
+                        confidence=0.8,
+                        evidence=[
+                            f"conical band of {len(faces)} face(s), width {round(width, 3)} mm",
+                            f"half angle {round(half_angle, 1)} deg, meets {len(angled)} face(s) at an edge",
+                        ],
+                    ),
+                )
+            )
+
+    def _cone_bands(self, model: ShapeModel) -> List[List[FaceRecord]]:
+        """Unclaimed cone faces, the touching arcs of one surface grouped together."""
+        cones = {
+            f.id: f for f in model.faces.values() if f.surface_type == CONE and f.claimed_by != "hole"
+        }
+        seen: Set[int] = set()
+        bands: List[List[FaceRecord]] = []
+        for first in sorted(cones):
+            if first in seen:
+                continue
+            seen.add(first)
+            band, pending = [], [cones[first]]
+            while pending:
+                face = pending.pop()
+                band.append(face)
+                for neighbor in model.neighbors(face.id):
+                    if neighbor.id in cones and neighbor.id not in seen and _surface_of(neighbor) == _surface_of(face):
+                        seen.add(neighbor.id)
+                        pending.append(neighbor)
+            bands.append(sorted(band, key=lambda f: f.id))
+        return bands
 
     def _evaluate(
         self, model: ShapeModel, face: FaceRecord

@@ -170,6 +170,7 @@ class FaceClassifier:
         record.axis_location = _pnt(cone.Axis().Location())
         half_angle = float(cone.SemiAngle())
         record.cone_half_angle_deg = abs(math.degrees(half_angle))
+        record.radial_slope = math.tan(half_angle)
         record.radius_mm = float(cone.RefRadius())
         record.angular_span_deg = math.degrees(abs(umax - umin))
         # V is measured along the slant; project onto the axis.
