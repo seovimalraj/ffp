@@ -417,7 +417,9 @@ class PocketFeature(FeatureBase):
     width_mm: float
     depth_mm: float
     area_mm2: float
-    bottom_type: str = Field(description="planar | curved | stepped | open | unknown")
+    bottom_type: str = Field(
+        description="planar | curved | stepped | open | through | unknown"
+    )
     closed: Optional[bool] = None
     corner_radius_mm: Optional[float] = None
     minimum_internal_radius_mm: Optional[float] = None
@@ -989,6 +991,21 @@ class MachiningAnalysisOptions(BaseModel):
     include_topology_entities: bool = False
 
 
+class MachinedFaceGroup(BaseModel):
+    """Faces of one machining type that no feature already accounts for."""
+
+    type: str = Field(
+        description=(
+            "flat_face_milled | flat_side_milled | flat_milled | curved_milled | "
+            "circular_milled | concave_fillet_edge_milled | convex_profile_edge_milled | "
+            "turn_diameter | turn_face | turn_form"
+        )
+    )
+    count: int
+    area_mm2: float
+    face_ids: List[int] = Field(default_factory=list)
+
+
 class MachiningAnalysisResponse(BaseModel):
     success: bool = True
     analysis_version: str = ANALYSIS_VERSION
@@ -1022,6 +1039,7 @@ class MachiningAnalysisResponse(BaseModel):
     )
 
     features: FeatureCollection = Field(default_factory=FeatureCollection)
+    machined_faces: List[MachinedFaceGroup] = Field(default_factory=list)
     feature_patterns: List[FeaturePattern] = Field(default_factory=list)
     feature_dimensions: List[FeatureDimensionRatio] = Field(default_factory=list)
     machining_flags: List[MachiningFlag] = Field(default_factory=list)

@@ -54,6 +54,10 @@ def _cylinder(x: float, y: float, z: float, radius: float, height: float, axis=(
     return _prim.BRepPrimAPI_MakeCylinder(frame, radius, height).Shape()
 
 
+def _common(a, b):
+    return _algo.BRepAlgoAPI_Common(a, b).Shape()
+
+
 def _cut(base, tool):
     return _algo.BRepAlgoAPI_Cut(base, tool).Shape()
 
@@ -99,6 +103,184 @@ def block_with_pocket(tmp_path: Path) -> str:
     """100 x 60 x 25 block with one open-top rectangular pocket 8 mm deep."""
     shape = _cut(_box(0, 0, 0, 100, 60, 25), _box(25, 18, 17, 50, 25, 20))
     return _write_step(shape, tmp_path / "block_with_pocket.step")
+
+
+def block_with_pocket_around_boss(tmp_path: Path) -> str:
+    """A 60 x 40 pocket, 8 mm deep, with a round boss standing in its middle.
+
+    The floor's centroid falls inside the boss, so it is not on the floor.
+    """
+    shape = _cut(_box(0, 0, 0, 100, 60, 20), _box(20, 10, 12, 60, 40, 8))
+    shape = _fuse(shape, _cylinder(50, 30, 12, 8.0, 8.0))
+    return _write_step(shape, tmp_path / "block_with_pocket_around_boss.step")
+
+
+def block_with_raised_ledge(tmp_path: Path) -> str:
+    """A step: one taller block beside a lower ledge, both on a base plate.
+
+    The ledge has one wall rising from it and three dropping away, so it is not
+    a pocket floor.
+    """
+    shape = _fuse(_box(0, 0, 0, 100, 60, 10), _box(30, 10, 10, 30, 40, 10))
+    shape = _fuse(shape, _box(60, 10, 10, 20, 40, 25))
+    return _write_step(shape, tmp_path / "block_with_raised_ledge.step")
+
+
+def block_with_filleted_pocket(tmp_path: Path) -> str:
+    """The block_with_pocket shape with a 3 mm fillet around the pocket floor."""
+    tool = _box(25, 18, 17, 50, 25, 20)
+    maker = _fillet.BRepFilletAPI_MakeFillet(tool)
+    explorer = _explorer.TopExp_Explorer(tool, _abs.TopAbs_EDGE)
+    seen = []
+    while explorer.More():
+        edge = _topods.TopoDS.Edge_s(explorer.Current()) if _ROOT == "OCP" else _topods.topods.Edge(explorer.Current())
+        vertices = _explorer.TopExp_Explorer(edge, _abs.TopAbs_VERTEX)
+        heights = []
+        while vertices.More():
+            vertex = _topods.TopoDS.Vertex_s(vertices.Current()) if _ROOT == "OCP" else _topods.topods.Vertex(vertices.Current())
+            point = (_brep.BRep_Tool.Pnt_s if _ROOT == "OCP" else _brep.BRep_Tool.Pnt)(vertex)
+            heights.append(point.Z())
+            vertices.Next()
+        if all(abs(z - 17) < 1e-6 for z in heights) and not any(edge.IsSame(e) for e in seen):
+            seen.append(edge)
+            maker.Add(3.0, edge)
+        explorer.Next()
+    shape = _cut(_box(0, 0, 0, 100, 60, 25), maker.Shape())
+    return _write_step(shape, tmp_path / "block_with_filleted_pocket.step")
+
+
+def block_with_through_slot(tmp_path: Path) -> str:
+    """A 10 mm wide, 5 mm deep channel running the full length of a block."""
+    shape = _cut(_box(0, 0, 0, 100, 60, 25), _box(-5, 25, 20, 110, 10, 10))
+    return _write_step(shape, tmp_path / "block_with_through_slot.step")
+
+
+def block_with_upright_on_a_plate(tmp_path: Path) -> str:
+    """A five-sided upright standing on a plate, none of its sides parallel.
+
+    Each side has the plate and two neighbours around it, but nothing on it
+    faces anything else, so no side is the floor of a pocket.
+    """
+    polygon = _mod("BRepBuilderAPI").BRepBuilderAPI_MakePolygon()
+    for index in range(5):
+        angle = math.radians(72 * index)
+        polygon.Add(_gp.gp_Pnt(50 + 20 * math.cos(angle), 50 + 20 * math.sin(angle), 10))
+    polygon.Close()
+    face = _mod("BRepBuilderAPI").BRepBuilderAPI_MakeFace(polygon.Wire()).Face()
+    upright = _prim.BRepPrimAPI_MakePrism(face, _gp.gp_Vec(0, 0, 30)).Shape()
+    shape = _fuse(_box(0, 0, 0, 100, 100, 10), upright)
+    return _write_step(shape, tmp_path / "block_with_upright_on_a_plate.step")
+
+
+def block_with_filleted_side_lugs(tmp_path: Path) -> str:
+    """Two round lugs on one side of a plate, blended into it with fillets.
+
+    The side between them has a fillet rising at each end and the plate's top
+    and bottom beyond those, but it is the outside of the part, not a pocket.
+    """
+    shape = _box(0, 0, 0, 100, 60, 20)
+    for x in (20, 80):
+        shape = _fuse(shape, _cylinder(x, 63, 0, 8.0, 20.0))
+    edge_of = _topods.TopoDS.Edge_s if _ROOT == "OCP" else _topods.topods.Edge
+    vertex_of = _topods.TopoDS.Vertex_s if _ROOT == "OCP" else _topods.topods.Vertex
+    point_of = _brep.BRep_Tool.Pnt_s if _ROOT == "OCP" else _brep.BRep_Tool.Pnt
+    # One top and one bottom face each, or the kernel cannot run the fillets out.
+    unify = _mod("ShapeUpgrade").ShapeUpgrade_UnifySameDomain(shape, True, True, False)
+    unify.Build()
+    shape = unify.Shape()
+    maker = _fillet.BRepFilletAPI_MakeFillet(shape)
+    explorer = _explorer.TopExp_Explorer(shape, _abs.TopAbs_EDGE)
+    seen = []
+    while explorer.More():
+        edge = edge_of(explorer.Current())
+        vertices = _explorer.TopExp_Explorer(edge, _abs.TopAbs_VERTEX)
+        points = []
+        while vertices.More():
+            points.append(point_of(vertex_of(vertices.Current())))
+            vertices.Next()
+        upright = len(points) == 2 and abs(points[0].Z() - points[1].Z()) > 19
+        on_side = all(abs(p.Y() - 60) < 1e-6 and 5 < p.X() < 95 for p in points)
+        if upright and on_side and not any(edge.IsSame(e) for e in seen):
+            seen.append(edge)
+            maker.Add(3.0, edge)
+        explorer.Next()
+    return _write_step(maker.Shape(), tmp_path / "block_with_filleted_side_lugs.step")
+
+
+def plate_with_a_window(tmp_path: Path) -> str:
+    """A 10 mm plate with a 30 x 20 rectangular opening right through it."""
+    shape = _cut(_box(0, 0, 0, 100, 60, 10), _box(35, 20, -5, 30, 20, 20))
+    return _write_step(shape, tmp_path / "plate_with_a_window.step")
+
+
+def plate_with_a_long_rounded_opening(tmp_path: Path) -> str:
+    """A through opening with two flat sides and two round ends, 40 x 10."""
+    tool = _fuse(_box(35, 25, -5, 30, 10, 20), _cylinder(35, 30, -5, 5.0, 20.0))
+    tool = _fuse(tool, _cylinder(65, 30, -5, 5.0, 20.0))
+    shape = _cut(_box(0, 0, 0, 100, 60, 10), tool)
+    return _write_step(shape, tmp_path / "plate_with_a_long_rounded_opening.step")
+
+
+def two_plates_joined_by_a_square_post(tmp_path: Path) -> str:
+    """Walls running from a loop in one face to a loop in another, around a post."""
+    shape = _fuse(_box(0, 0, 0, 100, 60, 5), _box(0, 0, 25, 100, 60, 5))
+    shape = _fuse(shape, _box(40, 20, 5, 20, 20, 20))
+    return _write_step(shape, tmp_path / "two_plates_joined_by_a_square_post.step")
+
+
+def angle_bracket_with_inner_fillet(tmp_path: Path) -> str:
+    """An L bracket with an R5 fillet in its inside corner."""
+    shape = _fuse(_box(0, 0, 0, 100, 40, 10), _box(0, 0, 0, 10, 40, 50))
+    unify = _mod("ShapeUpgrade").ShapeUpgrade_UnifySameDomain(shape, True, True, False)
+    unify.Build()
+    shape = unify.Shape()
+    maker = _fillet.BRepFilletAPI_MakeFillet(shape)
+    explorer = _explorer.TopExp_Explorer(shape, _abs.TopAbs_ShapeEnum.TopAbs_EDGE)
+    vertex_of = _topods.TopoDS.Vertex_s if _ROOT == "OCP" else _topods.topods.Vertex
+    point_of = _brep.BRep_Tool.Pnt_s if _ROOT == "OCP" else _brep.BRep_Tool.Pnt
+    seen = []
+    while explorer.More():
+        edge = occ.to_edge(explorer.Current())
+        vertices = _explorer.TopExp_Explorer(edge, _abs.TopAbs_ShapeEnum.TopAbs_VERTEX)
+        points = []
+        while vertices.More():
+            points.append(point_of(vertex_of(vertices.Current())))
+            vertices.Next()
+        inside = all(abs(q.X() - 10) < 1e-6 and abs(q.Z() - 10) < 1e-6 for q in points)
+        if inside and not any(edge.IsSame(e) for e in seen):
+            seen.append(edge)
+            maker.Add(5.0, edge)
+        explorer.Next()
+    return _write_step(maker.Shape(), tmp_path / "angle_bracket_with_inner_fillet.step")
+
+
+def shaft_with_a_flat(tmp_path: Path) -> str:
+    """A 20 mm shaft, 40 long, with one flat milled along its whole length."""
+    shape = _cut(_cylinder(0, 0, 0, 10.0, 40.0), _box(8, -20, -5, 20, 40, 50))
+    return _write_step(shape, tmp_path / "shaft_with_a_flat.step")
+
+
+def shaft_with_a_chamfered_end(tmp_path: Path) -> str:
+    """A 20 mm shaft with a wide conical lead on one end."""
+    frame = _gp.gp_Ax2(_gp.gp_Pnt(0, 0, 40), _gp.gp_Dir(0, 0, 1))
+    cone = _prim.BRepPrimAPI_MakeCone(frame, 10.0, 4.0, 10.0).Shape()
+    shape = _fuse(_cylinder(0, 0, 0, 10.0, 40.0), cone)
+    return _write_step(shape, tmp_path / "shaft_with_a_chamfered_end.step")
+
+
+def arm_with_a_curved_end(tmp_path: Path) -> str:
+    """A flat arm ending in a large quarter-round: curved, but not a round part."""
+    quarter = _common(_cylinder(0, 0, 0, 90.0, 10.0), _box(0, 0, 0, 90, 90, 10))
+    shape = _fuse(quarter, _box(-10, 0, 0, 10, 90, 10))
+    return _write_step(shape, tmp_path / "arm_with_a_curved_end.step")
+
+
+def stepped_shaft_with_a_square_flange(tmp_path: Path) -> str:
+    """Three turned diameters and a square flange centred on them."""
+    shape = _fuse(_cylinder(0, 0, 0, 8.0, 20.0), _cylinder(0, 0, 20, 10.0, 20.0))
+    shape = _fuse(shape, _cylinder(0, 0, 40, 6.0, 20.0))
+    shape = _fuse(shape, _box(-25, -25, 60, 50, 50, 8))
+    return _write_step(shape, tmp_path / "stepped_shaft_with_a_square_flange.step")
 
 
 def block_with_slot(tmp_path: Path) -> str:

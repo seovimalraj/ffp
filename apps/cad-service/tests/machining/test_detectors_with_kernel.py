@@ -12,8 +12,10 @@ from pathlib import Path
 
 import pytest
 
+from app.machining.config import MachiningConfig
 from app.machining.detectors.shared import local_normal
-from app.machining.records import CONE
+from app.machining.detectors.through_pockets import ThroughPocketDetector
+from app.machining.records import CONE, EdgeRecord, FaceRecord, ShapeModel
 from app.machining.topology import TopologyAnalyzer
 
 from . import fixtures
@@ -292,6 +294,77 @@ class TestHoleDetector:
 
 
 class TestPocketDetector:
+    def test_a_rim_stays_one_loop_when_a_corner_sits_on_a_rounding_boundary(self):
+        # Two edges meeting at one point, whose copies differ in the last bits.
+        low, high = 7.6835 - 1e-14, 7.6835 + 1e-14
+        model = ShapeModel(
+            edges={
+                1: EdgeRecord(id=1, start=(0.0, 0.0, 0.0), end=(0.0, low, 0.0)),
+                2: EdgeRecord(id=2, start=(0.0, high, 0.0), end=(5.0, 0.0, 0.0)),
+            }
+        )
+        face = FaceRecord(id=1, edge_ids=[1, 2, 3], outer_edge_ids=[3])
+        detector = ThroughPocketDetector(MachiningConfig())
+        assert detector._inner_loops(model, face) == [[1, 2]]
+
+    def test_an_opening_right_through_is_one_pocket(self, analyze, step_dir):
+        features = analyze(fixtures.plate_with_a_window(step_dir))["features"]
+        assert len(features["pockets"]) == 1
+        pocket = features["pockets"][0]
+        assert pocket["bottom_type"] == "through"
+        assert pocket["length_mm"] == pytest.approx(30.0, abs=1e-3)
+        assert pocket["width_mm"] == pytest.approx(20.0, abs=1e-3)
+        assert pocket["depth_mm"] == pytest.approx(10.0, abs=1e-3)
+        assert pocket["wall_count"] == 4
+        assert features["slots"] == []
+
+    def test_a_round_ended_opening_is_a_through_pocket(self, analyze, step_dir):
+        pockets = analyze(fixtures.plate_with_a_long_rounded_opening(step_dir))["features"]["pockets"]
+        assert len(pockets) == 1
+        assert pockets[0]["length_mm"] == pytest.approx(40.0, abs=1e-3)
+        assert pockets[0]["width_mm"] == pytest.approx(10.0, abs=1e-3)
+
+    def test_a_round_hole_is_not_a_through_pocket(self, analyze, step_dir):
+        features = analyze(fixtures.simple_block_with_through_hole(step_dir))["features"]
+        assert features["pockets"] == []
+
+    def test_a_post_between_two_plates_is_not_a_through_pocket(self, analyze, step_dir):
+        pockets = analyze(fixtures.two_plates_joined_by_a_square_post(step_dir))["features"]["pockets"]
+        assert [p for p in pockets if p["bottom_type"] == "through"] == []
+
+    def test_the_side_between_two_blended_lugs_is_not_a_pocket(self, analyze, step_dir):
+        features = analyze(fixtures.block_with_filleted_side_lugs(step_dir))["features"]
+        assert features["pockets"] == []
+        assert features["slots"] == []
+
+    def test_a_channel_open_at_both_ends_is_a_through_slot(self, analyze, step_dir):
+        features = analyze(fixtures.block_with_through_slot(step_dir))["features"]
+        assert len(features["slots"]) == 1
+        assert features["slots"][0]["subtype"] == "through_slot"
+        assert features["slots"][0]["depth_mm"] == pytest.approx(5.0, abs=1e-3)
+        assert features["pockets"] == []
+
+    def test_the_sides_of_an_upright_are_not_pockets(self, analyze, step_dir):
+        features = analyze(fixtures.block_with_upright_on_a_plate(step_dir))["features"]
+        assert features["pockets"] == []
+        assert features["slots"] == []
+
+    def test_a_pocket_floor_with_a_boss_in_its_middle_is_found(self, analyze, step_dir):
+        pockets = analyze(fixtures.block_with_pocket_around_boss(step_dir))["features"]["pockets"]
+        assert len(pockets) == 1
+        assert pockets[0]["depth_mm"] == pytest.approx(8.0, abs=1e-3)
+        assert pockets[0]["closed"] is True
+
+    def test_a_raised_ledge_is_not_a_pocket(self, analyze, step_dir):
+        features = analyze(fixtures.block_with_raised_ledge(step_dir))["features"]
+        assert features["pockets"] == []
+        assert features["slots"] == []
+
+    def test_a_filleted_floor_pocket_keeps_its_full_depth(self, analyze, step_dir):
+        pockets = analyze(fixtures.block_with_filleted_pocket(step_dir))["features"]["pockets"]
+        assert len(pockets) == 1
+        assert pockets[0]["depth_mm"] == pytest.approx(8.0, abs=1e-3)
+        assert pockets[0]["closed"] is True
     def test_a_rectangular_pocket_is_measured(self, analyze, step_dir):
         pockets = analyze(fixtures.block_with_pocket(step_dir))["features"]["pockets"]
         assert len(pockets) == 1

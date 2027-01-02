@@ -403,6 +403,12 @@ def oriented_bbox(shape: Any) -> Optional[tuple]:
     return half, axes, center
 
 
+def outer_wire(face: Any) -> Optional[Any]:
+    """``BRepTools::OuterWire`` across bindings, or ``None`` when unavailable."""
+    fn = _resolve_static((breptools, BRepTools), "OuterWire")
+    return None if fn is None else fn(face)
+
+
 def face_uv_bounds(face: Any) -> tuple:
     """``BRepTools::UVBounds`` across bindings -> ``(umin, umax, vmin, vmax)``."""
     fn = _resolve_static((breptools, BRepTools), "UVBounds")

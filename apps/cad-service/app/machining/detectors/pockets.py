@@ -8,12 +8,12 @@ no surrounding walls is just a flat surface, and is never reported as a pocket.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 from ..config import MachiningConfig
-from ..raycast import RayProbe
-from ..records import CYLINDER, PLANE, FaceRecord, ShapeModel
+from ..raycast import PointClassifier, RayProbe
+from ..records import CONE, CYLINDER, PLANE, SPHERE, TORUS, FaceRecord, ShapeModel
 from ..schemas import Detection, DetectionMethod, FeatureStatus, PocketFeature, Vector3
 from ..vectors import Vec, add, dot, project_scalar, scale
 from .shared import (
@@ -22,12 +22,22 @@ from .shared import (
     feature_id,
     group_coplanar,
     is_outer_face,
+    is_tangent_across,
+    local_normal,
     min_corner_radius,
     planar_dimensions_from_corners,
     wall_faces_of,
 )
 
 logger = logging.getLogger(__name__)
+
+#: Surfaces that can sit between a floor and its wall (floor fillet or chamfer).
+_BLEND_TYPES = (TORUS, CONE, SPHERE)
+
+#: Grid used to find a point on a floor whose centroid is not on the floor.
+_VISIBILITY_SAMPLES = 5
+
+_ORIGIN = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -78,6 +88,7 @@ class PocketDetector:
         #: Reported through ``debug_geometry`` so an empty pocket list can be
         #: told apart from a detector that quietly dropped everything.
         self.rejections: Dict[int, str] = {}
+        self._walls: Dict[int, List[FaceRecord]] = {}
 
     # -- candidate discovery ----------------------------------------------
 
@@ -85,6 +96,7 @@ class PocketDetector:
         # Face ids restart per model; a reused detector must not carry the
         # previous part's rejections into this one.
         self.rejections = {}
+        self._walls: Dict[int, List[FaceRecord]] = {}
         probe = RayProbe(model, self.config)
         if not probe.available:
             logger.warning(
@@ -92,16 +104,17 @@ class PocketDetector:
                 "from pocket walls and no pockets will be reported."
             )
             return []
+        solid = PointClassifier(model, self.config)
 
         fragments = [
             face
             for face in sorted(model.faces.values(), key=lambda f: f.id)
-            if self._is_floor_fragment(model, face, probe)
+            if self._is_floor_fragment(model, face, probe, solid)
         ]
 
         candidates: List[PocketCandidate] = []
         for group in group_coplanar(model, fragments, self.config):
-            candidate = self._evaluate_group(model, group)
+            candidate = self._evaluate_group(model, group, solid)
             if candidate is not None:
                 candidates.append(candidate)
         return candidates
@@ -116,7 +129,7 @@ class PocketDetector:
         self.rejections[floor.id] = reason
 
     def _is_floor_fragment(
-        self, model: ShapeModel, floor: FaceRecord, probe: RayProbe
+        self, model: ShapeModel, floor: FaceRecord, probe: RayProbe, solid: PointClassifier
     ) -> bool:
         """Structural floor checks that hold regardless of how big the piece is.
 
@@ -141,15 +154,122 @@ class PocketDetector:
         # neighbours, so geometry alone cannot separate it from a floor. The
         # difference is that a floor is visible looking down its own normal,
         # while a wall is edge-on to that view and hidden behind the part.
-        if not probe.is_face_exposed(floor.centroid, floor.normal):
+        if not self._has_rising_neighbour(model, floor):
+            self._reject(floor, "nothing rises from it")
+            return False
+        if not self._is_visible(model, floor, probe, solid):
             self._reject(
                 floor, "not visible along its own normal - a wall, not a floor"
             )
             return False
         return True
 
+    def _is_visible(
+        self, model: ShapeModel, floor: FaceRecord, probe: RayProbe, solid: PointClassifier
+    ) -> bool:
+        """True when some point of the floor is seen looking down its normal.
+
+        The centroid is tried first. On a floor that wraps a boss or a hole it
+        is not on the floor at all, and only then are points across the floor
+        tried: a centroid on the surface that cannot be seen means a wall.
+        """
+        if probe.is_face_exposed(floor.centroid, floor.normal):
+            return True
+        if solid.state(floor.centroid) == "ON" or not self._rising_walls(model, floor, solid):
+            return False
+        corners = bbox_corners(floor)
+        _, _, long_axis, short_axis = planar_dimensions_from_corners(corners, floor.normal)
+        spans = []
+        for axis in (long_axis, short_axis):
+            values = [dot(corner, axis) for corner in corners]
+            spans.append((min(values) - dot(floor.centroid, axis), max(values) - min(values)))
+        (u_low, u_size), (v_low, v_size) = spans
+        for i in range(_VISIBILITY_SAMPLES):
+            u = u_low + u_size * (i + 0.5) / _VISIBILITY_SAMPLES
+            for j in range(_VISIBILITY_SAMPLES):
+                v = v_low + v_size * (j + 0.5) / _VISIBILITY_SAMPLES
+                point = add(floor.centroid, add(scale(long_axis, u), scale(short_axis, v)))
+                if probe.is_face_exposed(point, floor.normal):
+                    return True
+        return False
+
+    def _rising_walls(
+        self, model: ShapeModel, floor: FaceRecord, solid: PointClassifier
+    ) -> List[FaceRecord]:
+        """Cached: every call classifies points against the whole solid."""
+        if floor.id not in self._walls:
+            self._walls[floor.id] = self._find_rising_walls(model, floor, solid)
+        return self._walls[floor.id]
+
+    def _has_rising_neighbour(self, model: ShapeModel, floor: FaceRecord) -> bool:
+        """A test on topology alone, to spare ray casts on faces with no walls."""
+        level = project_scalar(floor.centroid, _ORIGIN, floor.normal)
+        return any(
+            axial_range(face, floor.normal, _ORIGIN)[1]
+            > level + self.config.linear_tolerance_mm * 10
+            for face in model.neighbors(floor.id)
+        )
+
+    def _find_rising_walls(
+        self, model: ShapeModel, floor: FaceRecord, solid: PointClassifier
+    ) -> List[FaceRecord]:
+        """The walls that rise from a floor, through any fillet at its foot.
+
+        A neighbour that drops away from the floor is the side of a step or a
+        boss below it, not a wall of a recess.
+        """
+        level = project_scalar(floor.centroid, _ORIGIN, floor.normal)
+
+        def rises(face: FaceRecord) -> bool:
+            top = axial_range(face, floor.normal, _ORIGIN)[1]
+            return top > level + self.config.linear_tolerance_mm * 10
+
+        upright = {f.id for f in wall_faces_of(model, floor, self.config)}
+        walls: Dict[int, FaceRecord] = {}
+        for neighbor in model.neighbors(floor.id):
+            if not rises(neighbor):
+                continue
+            if neighbor.surface_type in _BLEND_TYPES or is_tangent_across(
+                model, floor, neighbor, self.config
+            ):
+                walls[neighbor.id] = neighbor
+                for beyond in wall_faces_of(model, replace(neighbor, normal=floor.normal), self.config):
+                    if (
+                        beyond.id != floor.id
+                        and rises(beyond)
+                        and self._is_inside_corner(model, floor, neighbor, beyond, solid)
+                    ):
+                        walls[beyond.id] = beyond
+            elif neighbor.id in upright and self._is_inside_corner(
+                model, floor, floor, neighbor, solid
+            ):
+                walls[neighbor.id] = neighbor
+        return list(walls.values())
+
+    def _is_inside_corner(
+        self,
+        model: ShapeModel,
+        floor: FaceRecord,
+        foot: FaceRecord,
+        wall: FaceRecord,
+        solid: PointClassifier,
+    ) -> bool:
+        """True when there is material just behind the wall, above the floor.
+
+        ``foot`` is what the wall stands on: the floor, or the blend between.
+        """
+        step = max(self.config.linear_tolerance_mm * 10, 0.01)
+        for edge in model.shared_edge_records(foot.id, wall.id):
+            outward = local_normal(wall, edge.midpoint)
+            if outward is None:
+                return True
+            point = add(edge.midpoint, add(scale(floor.normal, step), scale(outward, -step)))
+            if solid.is_material(point) is not False:
+                return True
+        return False
+
     def _evaluate_group(
-        self, model: ShapeModel, group: List[FaceRecord]
+        self, model: ShapeModel, group: List[FaceRecord], solid: PointClassifier
     ) -> Optional[PocketCandidate]:
         total_area = sum(f.area_mm2 for f in group)
         if total_area < self.config.pocket_min_area_mm2:
@@ -166,23 +286,42 @@ class PocketDetector:
         walls: List[FaceRecord] = []
         seen_wall_ids: set = set()
         for face in group:
-            for wall in wall_faces_of(model, face, self.config):
+            for wall in self._rising_walls(model, face, solid):
                 if wall.id in member_ids or wall.id in seen_wall_ids:
                     continue
                 seen_wall_ids.add(wall.id)
                 walls.append(wall)
 
-        if len(walls) < self.config.pocket_min_wall_count:
+        # Walls standing on an island inside the floor belong to a boss, not to
+        # a recess: only those on the outer boundary enclose the floor.
+        outer_edges = {edge for face in group for edge in (face.outer_edge_ids or face.edge_ids)}
+        enclosing = [w for w in walls if outer_edges.intersection(w.edge_ids)]
+        enclosing += [
+            w
+            for w in walls
+            if w not in enclosing
+            and any(w.id in model.face_neighbors.get(e.id, ()) for e in enclosing)
+            and not any(w.id in model.face_neighbors.get(face.id, ()) for face in group)
+        ]
+
+        closed = all(
+            self._is_closed(model, face, member_ids | seen_wall_ids) for face in group
+        )
+        # Either walled all round, or gripped between two walls that face each
+        # other (a through slot or an open notch). Rising faces beside a floor
+        # are not enough: the side of a lug on a plate has those too.
+        surrounded = closed and len(enclosing) >= self.config.pocket_min_wall_count
+        if not surrounded and not self._has_facing_walls(enclosing):
             for face in group:
                 self._reject(
                     face,
-                    f"{len(walls)} surrounding wall face(s), below "
-                    f"pocket_min_wall_count ({self.config.pocket_min_wall_count})",
+                    f"{len(enclosing)} surrounding wall face(s), neither enclosing "
+                    "the floor nor facing each other",
                 )
             return None
 
         normal = group[0].normal
-        depth = self._depth(group[0], walls, normal)
+        depth = self._depth(group[0], enclosing, normal)
         if depth < self.config.pocket_min_depth_mm:
             for face in group:
                 self._reject(
@@ -199,8 +338,6 @@ class PocketDetector:
                 self._reject(face, "degenerate in-plane dimensions")
             return None
 
-        ok_ids = member_ids | seen_wall_ids
-        closed = all(self._is_closed(model, face, ok_ids) for face in group)
         position = self._area_weighted_centroid(group, total_area)
 
         if len(group) > 1:
@@ -232,6 +369,16 @@ class PocketDetector:
             bottom_type="planar",
             position=position,
             evidence=evidence,
+        )
+
+    def _has_facing_walls(self, walls: List[FaceRecord]) -> bool:
+        """True when two planar walls look at each other across the floor."""
+        planar = [w for w in walls if w.surface_type == PLANE and w.normal is not None]
+        return any(
+            dot(a.normal, b.normal) < -0.98
+            and dot(add(b.centroid, scale(a.centroid, -1.0)), a.normal) > 0
+            for index, a in enumerate(planar)
+            for b in planar[index + 1 :]
         )
 
     def _area_weighted_centroid(self, faces: List[FaceRecord], total_area: float) -> Vec:
@@ -301,7 +448,9 @@ class PocketDetector:
                         confidence=0.9 if candidate.closed else 0.75,
                         evidence=candidate.evidence
                         + (
-                            ["floor boundary fully enclosed by walls"]
+                            []
+                            if candidate.bottom_type == "through"
+                            else ["floor boundary fully enclosed by walls"]
                             if candidate.closed
                             else ["floor boundary opens to a non-wall face"]
                         ),
